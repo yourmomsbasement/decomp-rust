@@ -1,48 +1,7 @@
-# Python-generated files
 __pycache__/
-*.py[oc]
+.pytest_cache/
+*.egg-info/
+.venv/
 build/
 dist/
-wheels/
-*.egg-info
-
-# Virtual environments
-.venv
-
-# Editor and local workspace files
-.vscode/
-.idea/
-.history/
-
-# Temporary files and tool caches
-/tmp/
-/temp/
-.ruff_cache/
-.mypy_cache/
-.tox/
-.coverage
-htmlcov/
-*.tmp
-*.swp
-*.bak
-.DS_Store
-Thumbs.db
-
-# DecompNet
-decompnet.db*
-projects/*/target/*.o
-export/
-.pytest_cache/
-
-# Website tooling and release artifacts (wheels are not kept in git)
-site/node_modules/
-.wrangler/
-site/public/dl/*.whl
-
-
-# The retired hosted network's server scripts (kept locally only)
-deploy/
-scripts/
-
-# Local development launcher
-launch-dev.ps1
+.decomp-rust/
