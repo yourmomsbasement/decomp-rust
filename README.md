@@ -26,3 +26,11 @@ Verification executes native candidate code with the current process user's priv
 Register the address, function size, ABI, coverage and completion summary in src/decomp_rust/fixtures/second-son.json. Provide the trusted function-specific replay.py in the same directory layout as the existing fixtures. Its arguments are the compiled library and the reference ELF. It must exit nonzero on disagreement and print the completion summary only after checking the full oracle. Changes to the fixture or manifest entry invalidate previous passes for that function.
 
 The fork starts from decompdecomp commit acecc5e and retains its history and license files.
+
+### Agent-authored leaf fixtures
+
+Agents can call `rust_inspect(function, size)` with an image-relative symbol and the byte count through its final return. After inspecting the assembly, call `rust_create_fixture(function, size, buffer_bytes, argument, returns, inputs)`. Use `none` or `u32` for the optional second argument, and `void`, `u8` or `u32` for the result. The first argument points to a writable byte buffer. Supply up to 32 additional u32 examples. For CLI access use `inspect SYMBOL SIZE` and `create-fixture manifest.json` with the same six fields.
+
+Registration checks the entire body against a restricted integer instruction set, fixed buffer bounds and forward in-body branches, and runs a reference smoke replay. Project-local registrations are atomic and idempotent. Each candidate gets the same deterministic fill patterns, repeated calls and full-buffer comparison including guard bytes. The fixture revision includes the runner and declared inputs. Provide symbol boundaries and ABI from the function map and caller evidence; the decoder checks instructions but cannot establish a C or Rust type signature. Functions with nested pointers or helper calls still need a specialized oracle.
+
+To reproduce the three-function MCP integration test with the project dependencies and rustc available, run `python tests/fixture_batch.py /path/to/eboot.elf`. It uses a fresh temporary project.
