@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+<title>inFAMOUS Second Son · decompdecomp Rust</title>
+<link rel="icon" href="/assets/icon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/tokens.css">
+<link rel="stylesheet" href="/assets/app.css">
+<link rel="stylesheet" href="/style.css"></head>
+<body>
+<div class="app">
+
+<!-- ================================================================ sidebar -->
+<aside class="nav" id="nav" aria-label="decompdecomp">
+  <div class="nav-top">
+    <a class="brand" href="#overview" aria-label="decompdecomp home">
+      <svg viewBox="0 -0.7 8.2 6.4" aria-hidden="true"><path d="M2 0h1v5H0V1h2zM1 2v2h1V2z"/><rect class="hl" x="3.35" y="-0.7" width="4.85" height="6.4"/><path class="on-hl" d="M6 0h1v5H4V1h2zM5 2v2h1V2z"/></svg>
+      <span>decomp<b>decomp</b></span>
+    </a>
+  </div>
+  <div class="nav-scroll"><p class="nav-label">Projects</p><div class="nav-projects">
+  <a class="nav-item" href="#overview">inFAMOUS Second Son</a></div></div>
+  <div class="nav-foot">    <a class="nav-item" href="#agents" data-route="agents"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill-rule="evenodd" d="M7.25 1h1.5v2H12a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 4 3h3.25zM4 4.5v7h8v-7zM6 6a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm4 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2zM6.5 9.25h3v1h-3z"/></svg>Agents &amp; models</a></div></aside><div class="main"><main id="project" class="view project">
+  <header class="phead"><div class="ph-row"><div class="ph-title"><div class="ph-chips"><span class="chip">PlayStation 4</span><span class="chip">Rust replay</span></div>
+  <div class="ph-name"><h1>inFAMOUS Second Son</h1></div></div></div>
+  <div class="team-start"><button class="primary" id="startTeam">Start team</button><button id="stopTeam" class="secondary" disabled>Stop team</button><output id="teamProgress" aria-live="polite"></output></div>
+  <nav class="ptabs" aria-label="This project"><a href="#overview">Overview</a><a href="#map">Function map</a><a href="#functions">Fixtures</a><a href="#replay">Replay</a><a href="#agents">Agents</a></nav></header>
+  <div class="progress-summary"><strong id="completion">Loading function inventory…</strong><progress id="progressMeter" value="0" max="1" aria-label="Functions covered by C or Rust"></progress></div>
+  <section id="map" class="panel map-panel"><header class="panel-head"><h2>Function map</h2><div id="legend" aria-label="Filter by function status"></div></header>
+  <p class="map-hint muted small">One cell per function, in address order. Select a cell to inspect it.</p>
+  <canvas tabindex="0" id="grid" aria-label="Function map. Navigate with arrow keys or search by function name below."></canvas>
+  <div class="map-controls"><label>Find function <input id="findFn" placeholder="Name or hexadecimal address"></label><output id="selected"></output><button id="polish" class="ghost small-btn">Queue subsystem polish</button><button id="defer" class="ghost small-btn">Set aside</button></div></section>
+  <section id="overview">
+  <article class="panel activity-panel"><header class="panel-head"><h2>Recently matched</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Last verified</th></tr></thead><tbody id="matchesBody"></tbody></table></article>
+  <article class="panel activity-panel"><header class="panel-head"><h2>Current solver assignments</h2></header><table><thead><tr><th>Solver</th><th>Function or task</th><th>Assignment</th></tr></thead><tbody id="solversBody"></tbody></table></article>
+  <article class="panel"><header class="panel-head"><h2>Latest offline replay</h2></header><p class="pad" id="latest"></p></article></section>
+  <section id="functions" hidden><section class="panel activity-panel"><header class="panel-head"><h2>Replay fixtures</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Attempts</th><th>Latest attempt</th><th>Fixture status</th></tr></thead><tbody id="functionsBody"></tbody></table></section></section>
+<section id="replay" hidden><h2>Replay the trajectory fixture</h2>
+<label id="drop"><b>Drop eboot.elf here</b><span>Run the trajectory comparison against your Second Son build.</span><input type="file" id="file"></label>
+<article class="panel pad"><h2>Latest replay</h2><div id="report">Loading…</div></article></section>
+<section id="agents" hidden>
+<section class="ag-apps" aria-labelledby="agAppsH">
+<div class="ag-apps-head"><h2 id="agAppsH">Project team</h2><button id="saveTeam">Save team</button></div>
+<datalist id="choices"></datalist><div class="ag-grid" id="agList"></div>
+<button class="secondary" id="addSolver">Add solver</button></section>
+<article class="panel pad"><h2>Solver assignments</h2><form id="assign"><label for="slot">Solver</label><select id="slot"></select>
+<label for="task">Task</label><textarea id="task" required maxlength="4096" placeholder="Function or replay objective"></textarea><button>Queue assignment</button></form>
+<div id="jobs"></div></article>
+<article class="panel pad"><h2>Blocker queue</h2><div id="queue"></div></article></section><p role="status" aria-live="polite" id="notice"></p></main></div></div><script src="/app.js"></script></html>

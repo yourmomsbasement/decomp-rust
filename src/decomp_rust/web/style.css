@@ -1,0 +1,16 @@
+.ptabs a[aria-current]{border-bottom:3px solid var(--hl);font-weight:700}
+.ph-actions a{padding:8px 14px;text-decoration:none}
+.project section[hidden]{display:none}
+.project article,.project .ag-apps{margin:18px 0}
+.agent-row h3,.agent-row output{display:block;margin:8px 0}
+.agent-row input,#assign select,#assign textarea{display:block;width:100%;margin:4px 0 12px}
+button:not(.secondary){cursor:pointer}.agent-row button,#saveTeam,#assign button,#addSolver{border:1px solid var(--line);padding:7px 12px;border-radius:var(--r-sm);margin-right:6px}
+#addSolver{margin-top:14px}#assign{max-width:640px;padding:12px 0}#drop{display:grid;gap:10px;margin:16px 0;border:2px dashed var(--line);padding:24px}#drop.over{border-color:var(--match)}
+#notice{padding:12px 0}#jobs li,#queue li{white-space:pre-wrap;overflow-wrap:anywhere}
+.progress-summary{display:flex;align-items:center;gap:20px;margin:18px 0 22px}.progress-summary strong{font:600 18px Archivo,sans-serif}.progress-summary progress{accent-color:#67d29c;width:min(180px,20vw);height:6px}
+#grid{display:block;width:100%;background:#181b20;cursor:crosshair}#legend,.map-controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}#legend button{background:transparent;color:var(--ink);padding:4px;font-size:12px}#legend button::before{content:'';display:inline-block;width:9px;height:9px;margin-right:5px;background:#414957}#legend [data-filter="complete"]::before{background:#67d29c}#legend [data-filter="working"]::before{background:#ffc469}#legend [data-filter="aside"]::before{background:#ae94dd}#legend [aria-pressed="true"]{outline:1px solid var(--line)}.map-controls{padding:14px}.map-controls input{margin-left:6px}.map-controls output{font-family:var(--mono);font-size:12px}.map-controls button{margin-left:auto}
+
+.team-start{display:flex;align-items:center;gap:14px;margin:12px 0}.team-start output{font-size:13px;color:var(--muted)}
+.activity-panel{overflow-x:auto}.activity-panel table{width:100%;border-collapse:collapse}.activity-panel th,.activity-panel td{text-align:left;padding:8px 14px;border-bottom:1px solid var(--line)}.activity-panel td:first-child{font-family:var(--mono)}
+#legend [data-filter="c_matched"]::before{background:#74bafa}
+#legend [data-filter="blocked"]::before{background:#ee866e}
