@@ -17,3 +17,12 @@ backups/
 exported-crate/
 solver-*/
 blocker_clusters*.json
+
+# Title-specific data (kept locally, not distributed)
+src/decomp_rust/fixtures/
+src/decomp_rust/web/functions.json
+tests/mixed_replay/
+tests/large_replay/
+tests/tooler_shift.json
+docs/WINDOWS_HYBRID_ELF_DEBUG_HANDOFF.md
+docs/WINDOWS_SHADER_REWRITER_HANDOFF.md

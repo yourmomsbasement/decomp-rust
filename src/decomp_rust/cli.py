@@ -16,7 +16,9 @@ from . import authored, call_fixture, internal_fixture
 
 FIXTURES = Path(__file__).with_name("fixtures")
 REFERENCE = "614c3949a11a2bb3504207159cabbef492af1b9d"
-CASES = json.loads((FIXTURES / "second-son.json").read_text())
+# Title-specific fixtures are kept locally and not distributed; a fresh clone has none.
+_CASES_FILE = FIXTURES / "second-son.json"
+CASES = json.loads(_CASES_FILE.read_text()) if _CASES_FILE.is_file() else {}
 
 _FILE_SHA_CACHE = {}
 _REVISION_CACHE = {}

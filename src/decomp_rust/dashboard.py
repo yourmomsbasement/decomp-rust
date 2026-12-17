@@ -102,7 +102,8 @@ class Dashboard:
             except OSError:
                 pass
         tool_reloader.init_baseline()
-        inventory=json.loads((WEB/"functions.json").read_text())
+        inv_file=WEB/"functions.json"
+        inventory=json.loads(inv_file.read_text()) if inv_file.is_file() else {"addresses":[],"names":{}}
         self.function_names={inventory["names"].get(str(a),f"func_{a:08X}") for a in inventory["addresses"]}
 
     def save_preset(self,data):
