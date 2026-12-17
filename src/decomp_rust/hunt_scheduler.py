@@ -133,12 +133,72 @@ def _save(path: Path, state: dict) -> None:
     os.replace(tf.name, path)
 
 
-def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, hunt_share: float = 0.7,
-                 stress_cases: int = 160, batch: int = 2, dry_run: bool = False, log=None) -> dict:
-    from . import accuracy_audit
+DEFAULT_TIMEOUT = 90.0  # per-target replay timeout (s); 30 s hid slow-but-real results as timeouts
 
+
+def _hunt_task(project, names: list[str], stress_cases: int, timeout: float) -> dict:
+    """Hunt `names`; re-run each counterexample once to rule out a flake. Runs in-process or in a worker."""
+    from . import accuracy_audit
+    try:
+        res = accuracy_audit.hunt_partial_counterexamples(
+            project, limit=len(names), stress_cases=stress_cases, functions=names, timeout=timeout)
+    except Exception as exc:
+        res = {"per_function": [{"function": n, "status": "error", "detail": str(exc)[-300:]} for n in names]}
+    for pf in res.get("per_function") or []:
+        if pf.get("status") == "counterexample":
+            try:
+                again = accuracy_audit.hunt_partial_counterexamples(
+                    project, limit=1, stress_cases=stress_cases, functions=[pf["function"]], timeout=timeout)
+                pf["recheck"] = ((again.get("per_function") or [{}])[0]).get("status")
+            except Exception:
+                pf["recheck"] = "error"
+    return res
+
+
+def _unmocked_task(project, names: list[str]) -> dict:
+    from . import accuracy_audit
+    try:
+        return accuracy_audit.run_unmocked_integration_sweep(project, limit=len(names), functions=names)
+    except Exception as exc:
+        return {"per_function": {n: "error" for n in names}, "failed": [], "error": str(exc)[-300:]}
+
+
+# Worker-process side of `workers > 1`. Each worker is a spawned interpreter (no fork of a threaded
+# parent) holding its own Project and a single replay slot; only the parent touches the state file.
+_W_PROJECT = None
+
+
+def _worker_init(root: str, cache_root: str | None, audit_writes: bool) -> None:
+    global _W_PROJECT
+    os.environ["DECOMP_INPROCESS_REJECT"] = "1"  # one replay worker per scheduler worker
+    from .cli import Project
+    _W_PROJECT = Project(Path(root))
+    if cache_root:
+        _W_PROJECT.cache_root = Path(cache_root)
+    if not audit_writes:  # tests: keep verification/*.json untouched
+        from . import verifier
+        verifier._save_audit = lambda *a, **k: None
+
+
+def _worker_run(kind: str, names: list[str], stress_cases: int, timeout: float) -> tuple[dict, float]:
+    t0 = time.time()
+    res = (_hunt_task(_W_PROJECT, names, stress_cases, timeout) if kind == "hunt"
+           else _unmocked_task(_W_PROJECT, names))
+    return res, time.time() - t0
+
+
+def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, hunt_share: float = 0.7,
+                 stress_cases: int = 160, batch: int = 2, dry_run: bool = False, log=None,
+                 workers: int = 1, timeout: float = DEFAULT_TIMEOUT, state_path: Path | None = None,
+                 functions: list[str] | None = None, _audit_writes: bool = True) -> dict:
+    """Spend `budget_minutes` on the riskiest pending targets.
+
+    `workers > 1` runs targets in that many spawned worker processes (each with its own replay slot);
+    the parent stays the only writer of the state file. A target that hits `timeout` is recorded as
+    `timeout` (with the limit used) and is not marked done, so a later run with a larger `timeout`
+    retries it. `state_path` / `functions` exist for tests and targeted re-runs."""
     root = Path(project.root)
-    path = root / STATE_NAME
+    path = Path(state_path) if state_path else root / STATE_NAME
     state = _load_json(path)
     state.setdefault("version", 1)
     state.setdefault("done", {})
@@ -156,13 +216,28 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
                                    "footprint", "hunt_eligible", "unmocked_eligible")} for r in ranked[:200]],
     }
     done = state["done"]
+    only = set(functions) if functions is not None else None
+
+    def is_done(r: dict, kind: str) -> bool:
+        d = done.get(_key(r), {})
+        if kind not in d:
+            return False
+        if kind == "hunt" and d["hunt"].get("status") == "timeout":
+            # Old runs marked timeouts done after two 30 s attempts; retry them under a larger limit.
+            return float(d["hunt"].get("timeout") or 30.0) >= timeout
+        return True
 
     def pending(kind: str) -> list[dict]:
         flag = "hunt_eligible" if kind == "hunt" else "unmocked_eligible"
-        return [r for r in ranked if r[flag] and (force or kind not in done.get(_key(r), {}))]
+        out = [r for r in ranked if r[flag] and (only is None or r["function"] in only) and (force or not is_done(r, kind))]
+        if kind == "hunt" and not force:
+            out = [r for r in out if float(done.get(_key(r), {}).get("hunt_timeout", {}).get("timeout") or 0) < timeout]
+        return out
 
     queue = {"hunt": pending("hunt"), "unmocked": pending("unmocked")}
+    workers = max(1, int(workers))
     run_rec = {"started": round(started, 2), "budget_minutes": budget_minutes, "force": force,
+               "workers": workers, "timeout_s": timeout,
                "hunted": [], "unmocked": [], "counterexamples": [], "unmocked_failures": [],
                "queue_at_start": {k: len(v) for k, v in queue.items()}}
     if dry_run:
@@ -183,62 +258,53 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
         if log:
             log(msg)
 
-    while time.time() < deadline and (queue["hunt"] or queue["unmocked"]):
+    def next_task():
         kinds = [k for k in ("hunt", "unmocked") if queue[k] and share[k] > 0]
         if not kinds:
-            break
+            return None
         kind = min(kinds, key=lambda k: spent[k] / share[k])
         picks = [queue[kind].pop(0) for _ in range(min(batch, len(queue[kind])))]
-        names = [r["function"] for r in picks]
-        t0 = time.time()
+        return kind, [r["function"] for r in picks]
+
+    def record(kind: str, names: list[str], res: dict, secs: float) -> None:
+        now = round(time.time(), 2)
         if kind == "hunt":
-            try:
-                res = accuracy_audit.hunt_partial_counterexamples(
-                    project, limit=len(names), stress_cases=stress_cases, functions=names)
-            except Exception as exc:
-                res = {"per_function": [{"function": n, "status": "error", "detail": str(exc)[-300:]} for n in names]}
             seen = set()
             for pf in res.get("per_function") or []:
                 fn = pf["function"]
                 seen.add(fn)
                 status = pf["status"]
+                key = _key(by_fn[fn])
                 entry = {"function": fn, "rank": by_fn[fn]["rank"], "score": by_fn[fn]["score"], "status": status}
                 if status == "counterexample":
-                    # Re-run once to rule out a flake before reporting it.
-                    try:
-                        again = accuracy_audit.hunt_partial_counterexamples(
-                            project, limit=1, stress_cases=stress_cases, functions=[fn])
-                        st2 = ((again.get("per_function") or [{}])[0]).get("status")
-                    except Exception:
-                        st2 = "error"
-                    entry["confirmed"] = st2 == "counterexample"
+                    entry["confirmed"] = pf.get("recheck") == "counterexample"
                     entry["detail"] = pf.get("detail", "")
                     entry["kind"] = ("behaviour_mismatch" if "mismatch" in entry["detail"].lower()
                                      else "harness_error")  # e.g. Unicorn unmapped read: triage before blaming Rust
                     cx = {"function": fn, "run": by_fn[fn]["run"], "revision": by_fn[fn]["revision"],
-                          "confirmed": entry["confirmed"], "kind": entry["kind"], "detail": entry["detail"], "found": round(time.time(), 2)}
+                          "confirmed": entry["confirmed"], "kind": entry["kind"], "detail": entry["detail"], "found": now}
                     run_rec["counterexamples"].append(cx)
                     state["counterexamples"].append(cx)
                 elif pf.get("detail"):
                     entry["detail"] = pf["detail"][-200:]
                 run_rec["hunted"].append(entry)
                 if status in ("tested", "counterexample"):
-                    done.setdefault(_key(by_fn[fn]), {})["hunt"] = {"status": status, "at": round(time.time(), 2)}
+                    done.setdefault(key, {})["hunt"] = {"status": status, "at": now}
+                elif status == "timeout":
+                    # Not done: a later run with a larger --timeout picks it up again.
+                    entry["timeout_s"] = timeout
+                    done.setdefault(key, {})["hunt_timeout"] = {"timeout": timeout, "at": now}
                 else:
-                    # errors/timeouts are recorded but not marked done, so a later run retries them
-                    done.setdefault(_key(by_fn[fn]), {})["hunt_attempts"] = (
-                        done.get(_key(by_fn[fn]), {}).get("hunt_attempts", 0) + 1)
-                    if done[_key(by_fn[fn])]["hunt_attempts"] >= 2:
-                        done[_key(by_fn[fn])]["hunt"] = {"status": status, "at": round(time.time(), 2)}
+                    # errors are recorded but not marked done, so a later run retries them once
+                    d = done.setdefault(key, {})
+                    d["hunt_attempts"] = d.get("hunt_attempts", 0) + 1
+                    if d["hunt_attempts"] >= 2:
+                        d["hunt"] = {"status": status, "at": now}
             for fn in names:
                 if fn not in seen:  # filtered out by the hunt itself (no fixture / generation)
                     run_rec["hunted"].append({"function": fn, "status": "ineligible"})
-                    done.setdefault(_key(by_fn[fn]), {})["hunt"] = {"status": "ineligible", "at": round(time.time(), 2)}
+                    done.setdefault(_key(by_fn[fn]), {})["hunt"] = {"status": "ineligible", "at": now}
         else:
-            try:
-                res = accuracy_audit.run_unmocked_integration_sweep(project, limit=len(names), functions=names)
-            except Exception as exc:
-                res = {"per_function": {n: "error" for n in names}, "failed": [], "error": str(exc)[-300:]}
             per = res.get("per_function") or {}
             fails = {f.get("function"): f.get("detail", "") for f in res.get("failed") or []}
             for fn in names:
@@ -249,17 +315,68 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
                     entry["detail"] = fails.get(fn, "")[-200:]
                 if status == "failed":
                     entry["detail"] = fails.get(fn, "")
-                    fx = {"function": fn, "run": by_fn[fn]["run"], "detail": entry["detail"], "found": round(time.time(), 2)}
+                    fx = {"function": fn, "run": by_fn[fn]["run"], "detail": entry["detail"], "found": now}
                     run_rec["unmocked_failures"].append(fx)
                     state["unmocked_failures"].append(fx)
                 run_rec["unmocked"].append(entry)
                 if status != "error":
-                    done.setdefault(_key(by_fn[fn]), {})["unmocked"] = {"status": status, "at": round(time.time(), 2)}
-        spent[kind] += time.time() - t0
-        note(f"{kind}: {names} in {time.time() - t0:.1f}s (left {max(0, deadline - time.time()):.0f}s)")
+                    done.setdefault(_key(by_fn[fn]), {})["unmocked"] = {"status": status, "at": now}
+        spent[kind] += secs
+        note(f"{kind}: {names} in {secs:.1f}s (left {max(0, deadline - time.time()):.0f}s)")
         run_rec["elapsed_s"] = round(time.time() - started, 1)
         run_rec["spent_s"] = {k: round(v, 1) for k, v in spent.items()}
         _save(path, state)
+
+    if workers == 1:
+        while time.time() < deadline:
+            task = next_task()
+            if task is None:
+                break
+            kind, names = task
+            t0 = time.time()
+            res = (_hunt_task(project, names, stress_cases, timeout) if kind == "hunt"
+                   else _unmocked_task(project, names))
+            record(kind, names, res, time.time() - t0)
+    else:
+        import multiprocessing as mp
+        from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
+        from concurrent.futures.process import BrokenProcessPool
+
+        def exc_of(fut):
+            return fut.exception() if fut.done() and not fut.cancelled() else None
+
+        cache_root = getattr(project, "cache_root", None)
+        with ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context("spawn"),
+                                 initializer=_worker_init,
+                                 initargs=(str(root), str(cache_root) if cache_root else None, _audit_writes)) as ex:
+            inflight = {}
+            broken = False
+            while True:
+                while not broken and len(inflight) < workers and time.time() < deadline:
+                    task = next_task()
+                    if task is None:
+                        break
+                    try:
+                        inflight[ex.submit(_worker_run, task[0], task[1], stress_cases, timeout)] = task
+                    except BrokenProcessPool:
+                        broken = True
+                        break
+                if not inflight:
+                    break
+                finished, _ = wait(inflight, return_when=FIRST_COMPLETED)
+                for fut in finished:
+                    kind, names = inflight.pop(fut)
+                    try:
+                        res, secs = fut.result()
+                    except Exception as exc:  # worker crashed: record as errors so a later run retries
+                        res, secs = ({"per_function": [{"function": n, "status": "error", "detail": str(exc)[-300:]}
+                                                       for n in names]} if kind == "hunt" else
+                                     {"per_function": {n: "error" for n in names}, "failed": []}), 0.0
+                    if isinstance(exc_of(fut), BrokenProcessPool):
+                        broken = True
+                    record(kind, names, res, secs)
+            if broken:
+                note("worker pool broke (a worker process died); stopping early, unfinished targets stay pending")
 
     run_rec["elapsed_s"] = round(time.time() - started, 1)
     run_rec["spent_s"] = {k: round(v, 1) for k, v in spent.items()}
@@ -301,6 +418,10 @@ def register_cli(subs) -> None:
     cmd.add_argument("--hunt-share", type=float, default=0.7, help="Fraction of the budget for partial hunts")
     cmd.add_argument("--stress-cases", type=int, default=160)
     cmd.add_argument("--batch", type=int, default=2)
+    cmd.add_argument("--workers", type=int, default=1,
+                     help="Parallel worker processes (1 = serial, the old behaviour; ~6 recommended)")
+    cmd.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT,
+                     help="Per-target replay timeout in seconds; timeouts are retried by a run with a larger value")
     cmd.add_argument("--dry-run", action="store_true", help="Rank and write the schedule without running anything")
 
 
@@ -308,4 +429,5 @@ def cli_run(project, a) -> dict:
     import sys
     return run_schedule(project, budget_minutes=a.budget_minutes, force=a.force, hunt_share=a.hunt_share,
                         stress_cases=a.stress_cases, batch=a.batch, dry_run=a.dry_run,
+                        workers=a.workers, timeout=a.timeout,
                         log=lambda m: print("hunt-schedule: " + m, file=sys.stderr, flush=True))

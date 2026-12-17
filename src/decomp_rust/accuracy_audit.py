@@ -539,7 +539,7 @@ def audit_ieee754_cvtt(project, *, stress_limit: int = 20) -> dict:
 
 
 def hunt_partial_counterexamples(project, *, limit: int = 20, stress_cases: int = 160,
-                                 functions: list[str] | None = None) -> dict:
+                                 functions: list[str] | None = None, timeout: float = 30.0) -> dict:
     """Run fresh-seed differential stress on already-verified `partial=True` functions to catch
     logic bugs hiding on previously untaken branches (zero revision drift).
 
@@ -592,7 +592,7 @@ def hunt_partial_counterexamples(project, *, limit: int = 20, stress_cases: int 
                     str(project.image),
                     lib_path=str(so),
                     stress=stress_cases,
-                    timeout=30,
+                    timeout=timeout,
                     cwd=work,
                     check=False,
                 )
