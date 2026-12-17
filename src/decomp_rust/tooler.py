@@ -10,7 +10,7 @@ import types
 from contextlib import closing
 from pathlib import Path
 
-from . import authored
+from . import authored, bulk, preflight_queue
 
 
 def digest(data):
@@ -82,6 +82,24 @@ class Tooler:
             row=db.execute("SELECT digest FROM active WHERE slot=1").fetchone()
             return row[0] if row else None
 
+    def enqueue_failure(self,request,source):
+        """Save a reproduced fixture failure, including its precise authoring API."""
+        args=request["params"]
+        case=dict(manifest=args,method=request["method"],source=source,base=self.active())
+        with closing(self.db()) as db,db:
+            db.execute("BEGIN IMMEDIATE")
+            prior=db.execute("""SELECT id,payload FROM ticket WHERE stage IN ('queued','claimed','tested')
+                AND json_extract(payload,'$.manifest.function')=?""",(args["function"],)).fetchone()
+            if prior:
+                if source and not json.loads(prior["payload"])["source"]:
+                    db.execute("UPDATE ticket SET payload=? WHERE id=? AND stage='queued'",(json.dumps(case),prior["id"]))
+                return dict(ticket=prior["id"])
+            payload=json.dumps(case,sort_keys=True)
+            key=digest(payload.encode())
+            db.execute("INSERT OR IGNORE INTO ticket(id,payload,error,stage) VALUES(?,?,?,'queued')",
+                       (key,payload,request["error"]))
+        return dict(ticket=key)
+
     def report_blocker(self, manifest: dict, source: str) -> dict:
         """Solver: submit the exact failing leaf fixture request and its original Rust candidate."""
         payload=json.dumps(dict(manifest=manifest,source=source,base=self.active()),sort_keys=True)
@@ -106,7 +124,8 @@ class Tooler:
             db.execute("BEGIN IMMEDIATE")
             row=db.execute("SELECT * FROM ticket WHERE owner=? AND stage IN ('claimed','tested') ORDER BY rowid LIMIT 1",(agent,)).fetchone()
             if not row:
-                row=db.execute("SELECT * FROM ticket WHERE stage='queued' ORDER BY (length(json_extract(payload,'$.source'))>0) DESC,rowid DESC LIMIT 1").fetchone()
+                selected=next((item for item in bulk.grouped(db) if item["stage"]=="queued"),None)
+                row=db.execute("SELECT * FROM ticket WHERE id=?",(selected["id"],)).fetchone() if selected else None
                 if not row: return {}
                 db.execute("UPDATE ticket SET owner=?,stage='claimed' WHERE id=?",(agent,row["id"]))
             case=json.loads(row["payload"])
@@ -129,7 +148,13 @@ class Tooler:
     @staticmethod
     def review_key(row):
         case=json.loads(row["payload"])
-        return digest(json.dumps([row["id"],row["tested"],case["base"]]).encode())
+        evidence=json.loads(row["evidence"])
+        review=[row["id"],row["tested"],case["base"]]
+        if "correction" in evidence:
+            review.append(evidence["correction"])
+        if evidence.get("bulk"):
+            review.append(evidence["bulk"])
+        return digest(json.dumps(review).encode())
 
     def review_action(self,ticket):
         with closing(self.db()) as db,db:
@@ -141,7 +166,8 @@ class Tooler:
             evidence=json.loads(row["evidence"])
             active=db.execute("SELECT digest FROM active WHERE slot=1").fetchone()
             base=active[0] if active else None
-            if evidence.get("gate")!="native_profile" and base!=case["base"]:
+            tested_base=evidence.get("correction",case)["base"]
+            if evidence.get("gate")!="native_profile" and base!=tested_base:
                 case["base"]=base
                 payload=json.dumps(case,sort_keys=True)
                 key=digest(payload.encode())
@@ -209,27 +235,55 @@ class Tooler:
                     shipped["solver_retry"]={k:result[k] for k in ("run","verdict","detail","source_sha256")}
                     db.execute("UPDATE ticket SET result=? WHERE id=?",(json.dumps(shipped),row["id"]))
 
-    def test_tooler(self,ticket: str,agent: str,runner_source: str,negative: str) -> dict:
-        """Test a trusted staged leaf runner, the unchanged solver case and a behavioral mutation."""
+    def test_tooler(self,ticket: str,agent: str,runner_source: str,negative: str,
+                    correction: dict | None = None) -> dict:
+        """Test a staged leaf runner and a behavioral mutation. An ABI correction supplies the current base, manifest and source."""
         from .cli import Project, initialize
         with closing(self.db()) as db, db:
             row=db.execute("SELECT * FROM ticket WHERE id=? AND owner=? AND stage IN ('claimed','tested')",(ticket,agent)).fetchone()
             if not row: raise ValueError("No active claim for this Tooler")
             case=json.loads(row["payload"])
+            if case.get("method")=="preflight":
+                raise ValueError("Use a pinned profile with a negative Rust control for source-free preflight")
+            original_manifest=case["manifest"]
+            positive=case
+            if correction is not None:
+                if (set(correction)!={"base","manifest","source"} or not case["source"] or
+                        set(correction["manifest"])!=set(original_manifest) or
+                        any(correction["manifest"][field]!=original_manifest[field] for field in ("function","size"))):
+                    raise ValueError("ABI correction requires exactly base, manifest and source, with an existing saved candidate. "
+                                     f"Keep function={original_manifest.get('function')} and size={original_manifest.get('size')}, "
+                                     f"manifest keys {sorted(original_manifest)}. Received correction keys {sorted(correction)}.")
+                if correction["base"]!=self.active():
+                    raise ValueError("Apply the ABI correction to the current active runner before testing")
+                positive=correction
+            evidence=dict(solver="passed",mutation="rejected")
             with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 root=Path(tmp)
                 initialize(root,self.project.image)
                 staged=Project(root)
                 key=release(staged,runner_source)
                 staged.leaf_release=key
-                manifest=case["manifest"]
+                manifest=positive["manifest"]
                 fn=manifest["function"]
+                if correction is not None:
+                    try:
+                        staged.create_fixture(**original_manifest)
+                    except ValueError as exc:
+                        evidence["original_manifest_rejected"]=str(exc)
+                    else:
+                        raise ValueError("The corrected runner accepted the original manifest")
                 brief=staged.create_fixture(**manifest)
                 def check(fn,revision,src,expected):
                     result=staged.verify(fn,revision,src)
                     if result["verdict"]!=expected or (expected=="replay_failed" and "Mismatch at call" not in result["detail"]):
-                        raise ValueError(f"Tooler gate failed: {result}")
-                check(fn,brief["revision"],case["source"],"replay_passed")
+                        raise ValueError(f"{fn} expected {expected}, got {result['verdict']}. {result['detail'] or 'Missing behavioral mismatch'}")
+                if correction is not None:
+                    rejected=staged.verify(fn,brief["revision"],case["source"])
+                    if rejected["verdict"]!="compile_failed" or "mismatched types" not in rejected["detail"]:
+                        raise ValueError(f"The original Rust ABI must fail before replay: {rejected}")
+                    evidence.update(correction=correction,original_source_verdict=rejected["verdict"])
+                check(fn,brief["revision"],positive["source"],"replay_passed")
                 check(fn,brief["revision"],negative,"replay_failed")
                 regressions=0
                 for file in sorted((self.project.root/"fixtures").glob("*.json")):
@@ -246,8 +300,9 @@ class Tooler:
                         path=self.project.root/"runs"/file.stem/run["run"]/"candidate.rs"
                         check(file.stem,prior["revision"],path.read_text(),verdict)
                         regressions+=1
+                evidence["bulk"]=bulk.stage(db,ticket,staged)
             release(self.project,runner_source)
-            evidence=dict(regression_cases=regressions,solver="passed",mutation="rejected")
+            evidence["regression_cases"]=regressions
             db.execute("UPDATE ticket SET stage='tested',tested=?,evidence=? WHERE id=? AND stage IN ('claimed','tested')",
                        (key,json.dumps(evidence),ticket))
         return dict(ticket=ticket,digest=key,**evidence)
@@ -261,8 +316,18 @@ class Tooler:
             if not row:
                 raise ValueError("No active claim for this Tooler")
             case=json.loads(row["payload"])
-            if case["source"]:
-                raise ValueError("Use the solver candidate regression gate for a ticket with source")
+            if case["source"] and case.get("method","create_fixture")=="create_fixture":
+                # Legacy callers were reported as leaves. Only accept a native
+                # profile for a confirmed caller with a failed routed replay.
+                fn=case["manifest"]["function"]
+                if not db.execute("SELECT 1 FROM sqlite_master WHERE name='recovery'").fetchone() or not db.execute(
+                        "SELECT 1 FROM recovery WHERE name=? AND json_extract(outcome,'$.state')='blocked'",(fn,)).fetchone():
+                    raise ValueError("Use the solver candidate regression gate for a ticket with source")
+                from .team import WorkBoard
+                with closing(WorkBoard(self.project.root).connect()) as board:
+                    if not board.execute("SELECT 1 FROM inventory_check WHERE name=? AND kind='caller' AND size=?",
+                                         (fn,case["manifest"].get("size"))).fetchone():
+                        raise ValueError("Use the solver candidate regression gate for a ticket with source")
             fn=case["manifest"]["function"]
             with tempfile.TemporaryDirectory(dir=self.directory) as tmp:
                 root=Path(tmp)
@@ -271,18 +336,55 @@ class Tooler:
                 key=release(staged,runner_source)
                 brief=staged.register_profile(fn,key)
                 spec=staged.custom(fn)
-                if spec["size"]!=case["manifest"]["size"]:
+                manifest=case["manifest"]
+                expected_size=manifest.get("size") or manifest.get("routines",{}).get(fn,{}).get("size")
+                if expected_size is None:
+                    raise ValueError("Missing original body size")
+                if spec["size"]!=expected_size:
                     raise ValueError("The staged profile must exercise the full reported body")
+                if case["source"]:
+                    positive=staged.verify(fn,brief["revision"],case["source"])
+                    if positive["verdict"]!="replay_passed":
+                        raise ValueError(f"Saved caller failed {fn} ({positive['verdict']}) {positive['detail']}")
                 rejected=staged.verify(fn,brief["revision"],negative)
                 if rejected["verdict"]!="replay_failed" or "mismatch" not in rejected["detail"].lower():
-                    raise ValueError(f"Behavioral negative control failed: {rejected}")
+                    raise ValueError(f"Behavioral negative control failed {fn} ({rejected['verdict']}) {rejected['detail']}")
+                staged.leaf_release=key
+                peers=bulk.stage(db,ticket,staged,native=True)
+                if case.get("category","").startswith("family:") and not any(
+                        value in ("fixture_registered","replay_passed") for value in peers.values()):
+                    from collections import Counter
+                    raise ValueError("No additional family member passed. Check layout variants: "+str(Counter(peers.values()).most_common(3)))
             release(self.project,runner_source)
-            evidence=dict(gate="native_profile",function=fn,body_bytes=spec["size"],
+            evidence=dict(bulk=peers,gate="native_profile",function=fn,body_bytes=spec["size"],
                           smoke="passed",negative_verdict=rejected["verdict"],negative_detail=rejected["detail"])
             db.execute("UPDATE ticket SET tested=?,stage='tested',evidence=? WHERE id=?",(key,json.dumps(evidence),ticket))
         return dict(digest=key,**evidence)
 
     def ship_tooler(self,ticket: str,reviewer: str,approved_digest: str) -> dict:
+        result=self._ship(ticket,reviewer,approved_digest)
+        if "preflight_retest" in result:
+            return result
+        rechecked=preflight_queue.retry(self.project,ticket,approved_digest)
+        from .queue_check import check
+        summary=check(self.project)
+        with closing(self.db()) as db,db:
+            evidence=json.loads(db.execute("SELECT evidence FROM ticket WHERE id=?",(ticket,)).fetchone()[0])
+            peers=evidence.get("bulk",{})
+            if peers or rechecked:
+                resolved={r["function"] for r in summary["unblocked"] if r["function"] in peers}
+                if rechecked:
+                    result["preflight_retest"]=rechecked
+                    resolved.update(n for n,v in rechecked.items() if v=="fixture_registered" and n!=result["function"])
+                result["bulk_resolved"]=sorted(set(result.get("bulk_resolved",[]))|resolved)
+                # A solver may have completed the representative during the sweep.
+                current=json.loads(db.execute("SELECT result FROM ticket WHERE id=?",(ticket,)).fetchone()[0])
+                if isinstance(current.get("solver_retry"),dict):
+                    result["solver_retry"]=current["solver_retry"]
+                db.execute("UPDATE ticket SET result=? WHERE id=? AND stage='shipped'",(json.dumps(result),ticket))
+        return result
+
+    def _ship(self,ticket,reviewer,approved_digest):
         """Reviewer: promote the reviewed digest and retry the saved solver operation locally."""
         with closing(self.db()) as db, db:
             db.execute("BEGIN IMMEDIATE")
@@ -297,20 +399,29 @@ class Tooler:
             case=json.loads(row["payload"])
             evidence=json.loads(row["evidence"])
             if evidence.get("gate")=="native_profile":
+                from .cli import Project
                 fn=case["manifest"]["function"]
                 brief=self.project.register_profile(fn,approved_digest)
                 result=dict(function=fn,revision=brief["revision"],reviewer=reviewer,release=approved_digest,
                             verdict="profile_registered",solver_retry="pending")
+                if case["source"]:
+                    retry=Project(self.project.root)
+                    retry.record_retry=False
+                    result=retry.verify(fn,brief["revision"],case["source"])
+                    if result["verdict"]!="replay_passed":
+                        raise ValueError("Caller retry failed")
+                    result.update(reviewer=reviewer,release=approved_digest)
                 db.execute("UPDATE ticket SET stage='shipped',result=? WHERE id=?",(json.dumps(result),ticket))
                 self.resolve_reports(db,ticket,case)
                 return result
-            if self.active()!=case["base"]:
+            positive=evidence.get("correction",case)
+            if self.active()!=positive["base"]:
                 raise ValueError("Active runner changed; refile against the new release")
             from .cli import Project
             retry=Project(self.project.root)
             retry.leaf_release=approved_digest
-            brief=retry.create_fixture(**case["manifest"])
-            result=retry.verify(brief["function"],brief["revision"],case["source"])
+            brief=retry.create_fixture(**positive["manifest"])
+            result=retry.verify(brief["function"],brief["revision"],positive["source"])
             if result["verdict"]!="replay_passed": raise ValueError(f"Solver retry failed: {result}")
             result.update(reviewer=reviewer,release=approved_digest)
             db.execute("INSERT OR REPLACE INTO active VALUES(1,?)",(approved_digest,))
