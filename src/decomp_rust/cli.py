@@ -1142,9 +1142,10 @@ def main():
             sub.add_argument("run")
             sub.add_argument("dest",type=Path)
     try:
-        from . import footprint_diff, hunt_scheduler
+        from . import addr_trace, footprint_diff, hunt_scheduler
         footprint_diff.register_cli(subs)
         hunt_scheduler.register_cli(subs)
+        addr_trace.register_cli(subs)
     except ImportError:
         pass
     a = parser.parse_args()
@@ -1393,6 +1394,9 @@ def main():
                 result = footprint_diff.cli_run(p, a)
             elif a.action == "hunt-schedule":
                 result = hunt_scheduler.cli_run(p, a)
+            elif a.action == "addr-trace":
+                from . import addr_trace
+                result = addr_trace.cli_run(p, a)
             elif a.action == "cegar-kb-bootstrap":
                 from . import cegar_kb
                 result = cegar_kb.bootstrap_from_fixtures(p.root)
