@@ -5,3 +5,15 @@ __pycache__/
 build/
 dist/
 .decomp-rust/
+
+# Built native accelerators (rebuild from native/ and src/decomp_rust/*.c)
+src/decomp_rust/decomp_*_rs
+src/decomp_rust/decomp_*_rs.new.*
+*.so
+native/*/target/
+
+# Local data, exports and scratch output
+backups/
+exported-crate/
+solver-*/
+blocker_clusters*.json
