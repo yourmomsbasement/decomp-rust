@@ -33,6 +33,7 @@ from pathlib import Path
 GENERATIONS = (6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16)
 _CVTT_RE = re.compile(r"\bv?cvtt(?:s[sd]|p[sd])2(?:si|dq)\b")
 _FLOAT_RE = re.compile(r"\bv?(?:add|sub|mul|div|sqrt|min|max|rcp|rsqrt|cvt[a-z0-9]*|u?comi|round|fmadd[0-9]*|fmsub[0-9]*)(?:s[sd]|p[sd])?\b")
+_HARNESS_LIMIT_RE = re.compile(r"outside limit|No unmockable callees|requires deeper sub-callees")
 _CONF_W = {"high": 30.0, "medium": 12.0, "low": 2.0}
 STATE_NAME = "hunt_schedule.json"
 
@@ -212,8 +213,10 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
                         st2 = "error"
                     entry["confirmed"] = st2 == "counterexample"
                     entry["detail"] = pf.get("detail", "")
+                    entry["kind"] = ("behaviour_mismatch" if "mismatch" in entry["detail"].lower()
+                                     else "harness_error")  # e.g. Unicorn unmapped read: triage before blaming Rust
                     cx = {"function": fn, "run": by_fn[fn]["run"], "revision": by_fn[fn]["revision"],
-                          "confirmed": entry["confirmed"], "detail": entry["detail"], "found": round(time.time(), 2)}
+                          "confirmed": entry["confirmed"], "kind": entry["kind"], "detail": entry["detail"], "found": round(time.time(), 2)}
                     run_rec["counterexamples"].append(cx)
                     state["counterexamples"].append(cx)
                 elif pf.get("detail"):
@@ -241,6 +244,9 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
             for fn in names:
                 status = per.get(fn, "ineligible")
                 entry = {"function": fn, "rank": by_fn[fn]["rank"], "score": by_fn[fn]["score"], "status": status}
+                if status == "failed" and _HARNESS_LIMIT_RE.search(fails.get(fn, "")):
+                    status = entry["status"] = "unsupported"  # harness refused (e.g. callee > 4096 B), not a mismatch
+                    entry["detail"] = fails.get(fn, "")[-200:]
                 if status == "failed":
                     entry["detail"] = fails.get(fn, "")
                     fx = {"function": fn, "run": by_fn[fn]["run"], "detail": entry["detail"], "found": round(time.time(), 2)}
@@ -263,6 +269,8 @@ def run_schedule(project, *, budget_minutes: float = 10.0, force: bool = False, 
         "unmocked_tested": sum(1 for v in done.values() if v.get("unmocked", {}).get("status") in ("passed", "failed")),
         "counterexamples": len(state["counterexamples"]),
         "confirmed_counterexamples": sum(1 for c in state["counterexamples"] if c.get("confirmed")),
+        "confirmed_behaviour_mismatches": sum(1 for c in state["counterexamples"]
+                                              if c.get("confirmed") and c.get("kind") == "behaviour_mismatch"),
         "unmocked_failures": len(state["unmocked_failures"]),
     }
     _save(path, state)
