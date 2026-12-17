@@ -37,6 +37,114 @@ RELEASE_COOLDOWN_SECONDS = 14400  # 4-hour cooldown before re-serving a released
 _FUNC_RE = re.compile(r"^func_[0-9A-Fa-f]{8}$")
 _SYM_RE = re.compile(r"^(?:func_[0-9A-Fa-f]{8}|D_[0-9A-Fa-f]{6,16})$")
 
+# ---- Optional packet trimming (opt-in; defaults reproduce the original payload) ----
+_PASSING = ("replay_passed", "binary_verified")
+_ASM_BYTES_RE = re.compile(r"^([0-9A-Fa-f]{8,16}):?\s+(?:[0-9A-Fa-f]{2} )+\s*(?=\S)")
+TRIM_PRESETS = {
+    "none": {"asm": "full", "prior_pass": "full", "rodata": "full", "donors": "full", "include_rules": True},
+    "lean": {"asm": "auto", "prior_pass": "auto", "rodata": "short", "donors": "auto", "include_rules": False},
+}
+_TRIM_CHOICES = {
+    "asm": ("full", "compact", "auto", "none"),
+    "prior_pass": ("full", "auto", "none"),
+    "rodata": ("full", "short", "none"),
+    "donors": ("full", "auto", "none"),
+}
+
+
+def resolve_trim(trim: str = "none", **overrides) -> dict:
+    """Merge a trim preset with per-field overrides (None/'' = keep preset value)."""
+    preset = (trim or "none").strip().lower()
+    if preset not in TRIM_PRESETS:
+        raise ValueError(f"trim must be one of {sorted(TRIM_PRESETS)}")
+    opts = dict(TRIM_PRESETS[preset])
+    for key, val in overrides.items():
+        if val is None or val == "":
+            continue
+        if key == "include_rules":
+            opts[key] = val if isinstance(val, bool) else str(val).strip().lower() not in ("0", "false", "no")
+            continue
+        v = str(val).strip().lower()
+        if v not in _TRIM_CHOICES[key]:
+            raise ValueError(f"{key} must be one of {list(_TRIM_CHOICES[key])}")
+        opts[key] = v
+    return opts
+
+
+def _compact_asm_line(line: str) -> str:
+    """Drop the raw opcode-byte column (if present) and collapse whitespace runs."""
+    m = _ASM_BYTES_RE.match(line)
+    if m:
+        line = m.group(1) + " " + line[m.end():]
+    return " ".join(line.split())
+
+
+def _has_verified_previous(pkt: dict) -> bool:
+    prev = pkt.get("previous") or {}
+    return prev.get("verdict") in _PASSING and bool(prev.get("source"))
+
+
+def trim_packet(pkt: dict, opts: dict) -> dict:
+    """Apply opt-in trimming to a library.packet() result in place.
+
+    Everything omitted stays reachable: assembly via rust_duet_lookup(function),
+    prior_pass/previous source via rust_duet_saved_source(function, run).
+    """
+    if opts == TRIM_PRESETS["none"]:
+        return pkt
+    fn = pkt.get("function", "func_XXXXXXXX")
+    verified_prev = _has_verified_previous(pkt)
+
+    asm_mode = opts["asm"]
+    if asm_mode == "auto":
+        asm_mode = "none" if verified_prev else "compact"
+    asm = pkt.get("assembly")
+    if isinstance(asm, list) and asm_mode != "full":
+        if asm_mode == "none":
+            pkt.pop("assembly", None)
+            pkt["assembly_omitted"] = (
+                f"{len(asm)} lines omitted (previous source already verified); "
+                f"fetch with rust_duet_lookup(symbol='{fn}') if needed"
+            )
+        else:
+            pkt["assembly"] = [_compact_asm_line(ln) for ln in asm]
+
+    pp = pkt.get("prior_pass")
+    if isinstance(pp, dict) and opts["prior_pass"] != "full":
+        prev_src = (pkt.get("previous") or {}).get("source", "")
+        why = ""
+        if opts["prior_pass"] == "none":
+            why = "omitted on request"
+        elif pp.get("source", "") == prev_src:
+            why = "identical to previous.source"
+        elif verified_prev:
+            why = "superseded by verified previous.source"
+        if why:
+            pkt["prior_pass"] = {
+                "run": pp.get("run"),
+                "omitted": f"{why}; fetch with rust_duet_saved_source(function='{fn}', run='{pp.get('run')}')",
+            }
+
+    ro = pkt.get("rodata_strings")
+    if isinstance(ro, list) and opts["rodata"] != "full":
+        if opts["rodata"] == "none":
+            pkt.pop("rodata_strings", None)
+        else:
+            short = []
+            for s in ro[:4]:
+                s = str(s)
+                short.append(s if len(s) <= 72 else s[:69] + "...")
+            pkt["rodata_strings"] = short
+
+    if "donors" in pkt and opts["donors"] != "full":
+        if opts["donors"] == "none" or (opts["donors"] == "auto" and verified_prev):
+            names = sorted(pkt.get("donors") or {})
+            pkt.pop("donors", None)
+            if names:
+                pkt["donors_omitted"] = f"{len(names)} C donor(s); fetch with rust_duet_lookup(symbol='{fn}')"
+    return pkt
+
+
 
 def _token_path(root: Path) -> Path:
     return Path(root) / "duet_mcp_token.txt"
@@ -176,7 +284,8 @@ class DuetMcpService:
             "duet_prompt": (
                 "You are connected to my local inFAMOUS Second Son Rust decompilation verifier via the decomp-rust MCP connector. "
                 "Work in a continuous loop using only these MCP tools:\n"
-                "1. Call rust_duet_claim_work(mode='auto', count=2) to claim functions with their full assembly, skeleton, prior_pass, rodata_strings, callee_names, and revision.\n"
+                "1. Call rust_duet_claim_work(mode='auto', count=2) to claim functions with their full assembly, skeleton, prior_pass, rodata_strings, callee_names, and revision "
+                "(pass trim='lean' to skip re-sending verified assembly, duplicate prior_pass source and donors; fetch them on demand with rust_duet_lookup / rust_duet_saved_source).\n"
                 "2. For polish/rename tasks: rewrite into clean, idiomatic Rust 2021 (NO naked_asm!, global_asm!, @GOTPCREL, or multi-line asm!), "
                 "give a descriptive snake_case function name via `/// doc comment\\n#[export_name = \"func_XXXXXXXX\"]\\npub unsafe extern \"C\" fn <descriptive_name>(...)` "
                 "(plus `#[allow(unused_imports)] use <descriptive_name> as func_XXXXXXXX;` and `// @module: <subsystem>`), rename all parameters/locals/fields meaningfully, "
@@ -206,6 +315,39 @@ class DuetMcpService:
                         "mode": {"type": "string", "enum": ["auto", "polish", "convert"], "default": "auto"},
                         "count": {"type": "integer", "minimum": 1, "maximum": 3, "default": 2},
                         "worker": {"type": "string", "default": "claude-duet"},
+                        "trim": {
+                            "type": "string",
+                            "enum": sorted(TRIM_PRESETS),
+                            "default": "none",
+                            "description": (
+                                "Payload trimming preset. 'none' = full packets (default). 'lean' = asm:auto, "
+                                "prior_pass:auto, rodata:short, donors:auto, include_rules:false. Per-field options below override the preset."
+                            ),
+                        },
+                        "asm": {
+                            "type": "string",
+                            "enum": list(_TRIM_CHOICES["asm"]),
+                            "description": "full | compact (drop opcode bytes, collapse spaces) | auto (none when previous source is verified, else compact) | none",
+                        },
+                        "prior_pass": {
+                            "type": "string",
+                            "enum": list(_TRIM_CHOICES["prior_pass"]),
+                            "description": "full | auto (omit when identical to or superseded by verified previous.source) | none. Omitted source stays readable via rust_duet_saved_source.",
+                        },
+                        "rodata": {
+                            "type": "string",
+                            "enum": list(_TRIM_CHOICES["rodata"]),
+                            "description": "full | short (first 4 strings, 72 chars each) | none",
+                        },
+                        "donors": {
+                            "type": "string",
+                            "enum": list(_TRIM_CHOICES["donors"]),
+                            "description": "full | auto (omit when previous source is verified) | none. Omitted donors stay readable via rust_duet_lookup.",
+                        },
+                        "include_rules": {
+                            "type": "boolean",
+                            "description": "Include the per-call rules text (default true; the same rules are in the Duet prompt).",
+                        },
                     },
                 },
             },
@@ -304,7 +446,21 @@ class DuetMcpService:
             raise ValueError(f"Invalid function symbol: {fn!r}")
         return f"func_{s[5:].upper()}"
 
-    def _claim_work(self, mode: str = "auto", count: int = 2, worker: str = "claude-duet") -> dict:
+    def _claim_work(
+        self,
+        mode: str = "auto",
+        count: int = 2,
+        worker: str = "claude-duet",
+        trim: str = "none",
+        asm: str | None = None,
+        prior_pass: str | None = None,
+        rodata: str | None = None,
+        donors: str | None = None,
+        include_rules: bool | None = None,
+    ) -> dict:
+        trim_opts = resolve_trim(
+            trim, asm=asm, prior_pass=prior_pass, rodata=rodata, donors=donors, include_rules=include_rules
+        )
         mode = (mode or "auto").strip().lower()
         if mode not in ("auto", "polish", "convert"):
             raise ValueError("mode must be 'auto', 'polish', or 'convert'")
@@ -414,9 +570,10 @@ class DuetMcpService:
             pkt = library.packet(project, fn, compact=True)
             pkt["duet_mode"] = rmode
             pkt["duet_note"] = info
+            trim_packet(pkt, trim_opts)
             packets.append(pkt)
 
-        return {
+        out = {
             "ok": True,
             "worker": worker,
             "lease_seconds": LEASE_TTL_SECONDS,
@@ -429,6 +586,9 @@ class DuetMcpService:
             ),
             "targets": packets,
         }
+        if not trim_opts["include_rules"]:
+            out.pop("rules")
+        return out
 
     def _verify(self, function: str, revision: str, source: str, worker: str = "claude-duet") -> dict:
         fn = self._norm_func(function)
@@ -572,6 +732,12 @@ class DuetMcpService:
                 mode=str(args.get("mode", "auto")),
                 count=int(args.get("count", 2)),
                 worker=str(args.get("worker", "claude-duet")),
+                trim=str(args.get("trim") or "none"),
+                asm=args.get("asm"),
+                prior_pass=args.get("prior_pass"),
+                rodata=args.get("rodata"),
+                donors=args.get("donors"),
+                include_rules=args.get("include_rules"),
             )
         if name == "rust_duet_verify":
             return self._verify(
