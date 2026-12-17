@@ -47,6 +47,7 @@ class AppWindow:
         settings.set_enable_developer_extras(args.dev)
         settings.set_enable_write_console_messages_to_stdout(True)  # the page's errors reach the app's log
         self.view.connect("decide-policy", self.on_policy)
+        self.view.connect("web-process-terminated", self.on_web_process_terminated)
         self.window.add(self.view)
         self.window.connect("delete-event", self.on_close_request)
         self.window.connect("key-press-event", self.on_key)
@@ -55,6 +56,17 @@ class AppWindow:
         GLib.io_add_watch(channel, GLib.PRIORITY_DEFAULT, GLib.IOCondition.IN | GLib.IOCondition.HUP, self.on_command)
         self.view.load_uri(args.url)
         self.window.show_all()
+
+    def on_web_process_terminated(self, _view, _reason):
+        """Auto-recover if WebKitWebProcess crashes instead of leaving a blank window."""
+        if not self.closing:
+            GLib.timeout_add(400, self._reload_after_crash)
+        return True
+
+    def _reload_after_crash(self):
+        if not self.closing:
+            self.view.reload()
+        return False
 
     def on_policy(self, _view, decision, kind):
         """Pages of other sites open in the user's browser, never in this window."""

@@ -25,27 +25,152 @@
   <div class="nav-foot">    <a class="nav-item" href="#agents" data-route="agents"><svg viewBox="0 0 16 16" aria-hidden="true"><path fill-rule="evenodd" d="M7.25 1h1.5v2H12a1.5 1.5 0 0 1 1.5 1.5v7A1.5 1.5 0 0 1 12 13H4a1.5 1.5 0 0 1-1.5-1.5v-7A1.5 1.5 0 0 1 4 3h3.25zM4 4.5v7h8v-7zM6 6a1 1 0 1 1 0 2 1 1 0 0 1 0-2zm4 0a1 1 0 1 1 0 2 1 1 0 0 1 0-2zM6.5 9.25h3v1h-3z"/></svg>Agents &amp; models</a></div></aside><div class="main"><main id="project" class="view project">
   <header class="phead"><div class="ph-row"><div class="ph-title"><div class="ph-chips"><span class="chip">PlayStation 4</span><span class="chip">Rust replay</span></div>
   <div class="ph-name"><h1>inFAMOUS Second Son</h1></div></div></div>
-  <div class="team-start"><button class="primary" id="startTeam">Start team</button><button id="stopTeam" class="secondary" disabled>Stop team</button><output id="teamProgress" aria-live="polite"></output></div>
-  <nav class="ptabs" aria-label="This project"><a href="#overview">Overview</a><a href="#map">Function map</a><a href="#functions">Fixtures</a><a href="#replay">Replay</a><a href="#agents">Agents</a></nav></header>
+  <div class="team-start"><button class="primary" id="startTeam">Start team</button><button id="stopTeam" class="secondary" disabled>Stop team</button><button id="architectToggleBtn" class="secondary" title="Start or stop the standalone CEGAR Architect loop independently of the solver team">Start Architect</button><button id="polishLinkBtn" class="secondary" title="Export crate, polish ABIs, compile Rust, and build PS4 hybrid eboot.elf (auto-starts at 100%)">Polish &amp; link PS4</button><button id="winVulkanBtn" class="secondary" title="Build separate Windows x86-64 + Vulkan source workspace and queue memory/Vulkan/CPU rewrites (auto-runs after 100%)">Win/Vulkan port</button><button id="updateToolsBtn" class="secondary" title="Hot-swap modified Rust accelerators, Python tools, and UI assets without interrupting active solvers">Update tools</button><button id="drainRestartBtn" class="secondary" hidden title="Wait for active solvers to finish their current turn, then restart cleanly on the same port">Drain &amp; restart</button><output id="teamProgress" aria-live="polite"></output></div>
+  <nav class="ptabs" aria-label="This project"><a href="#overview">Overview</a><a href="#map">Function map</a><a href="#functions">Fixtures</a><a href="#renames">Polish &amp; rename</a><a href="#library">Code &amp; notes</a><a href="#replay">Replay</a><a href="#agents">Agents</a><a href="#work">Agents · Work</a></nav></header>
   <div class="progress-summary"><strong id="completion">Loading function inventory…</strong><progress id="progressMeter" value="0" max="1" aria-label="Functions covered by C or Rust"></progress></div>
   <section id="map" class="panel map-panel"><header class="panel-head"><h2>Function map</h2><div id="legend" aria-label="Filter by function status"></div></header>
   <p class="map-hint muted small">One cell per function, in address order. Select a cell to inspect it.</p>
   <canvas tabindex="0" id="grid" aria-label="Function map. Navigate with arrow keys or search by function name below."></canvas>
-  <div class="map-controls"><label>Find function <input id="findFn" placeholder="Name or hexadecimal address"></label><output id="selected"></output><button id="polish" class="ghost small-btn">Queue subsystem polish</button><button id="defer" class="ghost small-btn">Set aside</button></div></section>
+  <div class="map-controls"><label>Find function <input id="findFn" placeholder="Name or hexadecimal address"></label><output id="selected"></output><button id="viewCode" class="ghost small-btn">Code &amp; notes</button><button id="polish" class="ghost small-btn">Queue subsystem polish</button><button id="defer" class="ghost small-btn">Set aside</button></div></section>
   <section id="overview">
+  <article class="panel" id="pipelineCard"><header class="panel-head"><h2>Pipeline phases</h2><span id="pipelineSummary" class="muted small"></span></header><div class="pipeline-grid" id="pipelineGrid"></div></article>
+  <article class="panel activity-panel"><header class="panel-head"><h2>Replay blockers</h2><div class="panel-actions"><span id="blockedTotal"></span><button id="triageBlockedBtn" class="ghost small-btn" title="Classify blocked functions and paused holds into exact root-cause clusters">Triage blockers</button><button id="resynthHoldsBtn" class="ghost small-btn" title="Non-destructively re-synthesize stale paused-hold fixtures using upgraded Round-7 + Callee-KB + Gen-17 CEGAR">Refresh holds</button><button id="selfImproveBtn" class="ghost small-btn" title="Refresh Callee KB and run a 4-gate gated Harness Architect self-improvement round">Self-improve</button><button id="recheckBlockedBtn" class="ghost small-btn" title="Clear blocked preflight cache and re-probe with the upgraded CEGAR engine">Re-check blocked</button></div></header><table><thead><tr><th>Primary blocker</th><th>Functions</th><th>Example</th></tr></thead><tbody id="blockerRows"></tbody></table><div id="triageSummary" class="pad muted small" hidden></div></article>
   <article class="panel activity-panel"><header class="panel-head"><h2>Recently matched</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Last verified</th></tr></thead><tbody id="matchesBody"></tbody></table></article>
-  <article class="panel activity-panel"><header class="panel-head"><h2>Current solver assignments</h2></header><table><thead><tr><th>Solver</th><th>Function or task</th><th>Assignment</th></tr></thead><tbody id="solversBody"></tbody></table></article>
+  <article class="panel activity-panel"><header class="panel-head"><h2>Current solver assignments</h2><span class="muted small">Click a solver row to inspect live activity</span></header><table><thead><tr><th>Solver</th><th>Function or task</th><th>Assignment</th></tr></thead><tbody id="solversBody"></tbody></table><div id="solverInspector" class="solver-inspector" hidden><div class="inspector-head"><strong id="inspTitle">Solver activity</strong><span id="inspMeta" class="muted small"></span><button id="inspRefresh" class="ghost small-btn">Refresh</button><button id="inspClose" class="ghost small-btn">Close</button></div><pre id="inspLog"></pre></div></article>
   <article class="panel"><header class="panel-head"><h2>Latest offline replay</h2></header><p class="pad" id="latest"></p></article></section>
-  <section id="functions" hidden><section class="panel activity-panel"><header class="panel-head"><h2>Replay fixtures</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Attempts</th><th>Latest attempt</th><th>Fixture status</th></tr></thead><tbody id="functionsBody"></tbody></table></section></section>
+  <section id="functions" hidden><section class="panel activity-panel"><header class="panel-head"><h2>Replay fixtures</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Attempts</th><th>Latest attempt</th><th>Fixture status</th><th>Evidence</th></tr></thead><tbody id="functionsBody"></tbody></table></section></section>
+  <section id="renames" hidden>
+  <article class="panel"><header class="panel-head"><h2>Polish &amp; semantic renaming</h2><div class="panel-actions"><input id="polishFilter" placeholder="Filter func_, name, or module"><button id="polishRefreshBtn" class="ghost small-btn">Refresh</button></div></header><div class="pipeline-grid" id="polishStatsGrid"></div></article>
+  <article class="panel pad" id="polishDiffPanel" hidden>
+    <div class="diff-head">
+      <div class="diff-title-wrap">
+        <h2 id="polishDiffTitle">Source comparison</h2>
+        <span id="polishDiffModule" class="chip" hidden></span>
+        <span id="polishDiffScore" class="score-badge"></span>
+      </div>
+      <div class="panel-actions">
+        <button id="polishDiffModeBtn" class="ghost small-btn">Unified diff</button>
+        <button id="polishOpenLibraryBtn" class="ghost small-btn">Code &amp; notes</button>
+        <button id="polishDiffCloseBtn" class="ghost small-btn">Close</button>
+      </div>
+    </div>
+    <p id="polishDiffSummary" class="muted small"></p>
+    <div class="diff-runs" id="polishDiffRuns" hidden>
+      <label>Previous run <select id="polishBeforeSelect"></select></label>
+      <label>Polished run <select id="polishAfterSelect"></select></label>
+    </div>
+    <div class="code-columns" id="polishSideBySide">
+      <div>
+        <div class="diff-pane-head"><h3>Previous source</h3><span id="polishBeforeMeta" class="muted small"></span></div>
+        <pre id="polishBeforeSrc"></pre>
+      </div>
+      <div>
+        <div class="diff-pane-head"><h3>Renamed / polished source</h3><span id="polishAfterMeta" class="muted small"></span></div>
+        <pre id="polishAfterSrc"></pre>
+      </div>
+    </div>
+    <div id="polishUnifiedWrap" hidden>
+      <div class="diff-pane-head"><h3>Unified diff (previous → renamed)</h3><span id="polishUnifiedMeta" class="muted small"></span></div>
+      <div id="polishUnifiedSrc" class="diff-unified"></div>
+    </div>
+  </article>
+  <article class="panel activity-panel"><header class="panel-head"><h2>Recently renamed &amp; polished functions</h2><span id="polishListMeta" class="muted small">Click any function or View diff link to compare previous vs renamed source</span></header><table><thead><tr><th>Function</th><th>Readable name</th><th>Module</th><th>Score</th><th>Summary</th><th>Updated</th><th>Source</th></tr></thead><tbody id="polishFnsBody"></tbody></table></article>
+  <details class="panel pad" id="polishGlobalsDetails"><summary id="polishGlobalsSummary">Recently renamed globals</summary><div class="activity-panel"><table><thead><tr><th>Global</th><th>Readable name</th><th>Updated</th></tr></thead><tbody id="polishGlobalsBody"></tbody></table></div></details>
+  </section>
+<section id="library" hidden>
+<form id="codeSearch"><label>Function <input id="codeName" required placeholder="func_0000B310"></label><button>Look up</button></form>
+<article class="panel pad"><h2 id="codeTitle">Function record</h2><label>Compile history <select id="codeRuns"></select></label><pre id="codeResult"></pre>
+<div class="code-columns"><div><h3>Retail assembly</h3><pre id="codeAsm"></pre></div>
+<div><h3>Rust source</h3><pre id="codeSource"></pre></div></div>
+<h3>Agent notes</h3><div id="codeNotes"></div></article></section>
 <section id="replay" hidden><h2>Replay the trajectory fixture</h2>
 <label id="drop"><b>Drop eboot.elf here</b><span>Run the trajectory comparison against your Second Son build.</span><input type="file" id="file"></label>
 <article class="panel pad"><h2>Latest replay</h2><div id="report">Loading…</div></article></section>
+<section id="work" hidden>
+<div class="work-kpis" id="workKpis"></div>
+<article class="panel activity-panel">
+<header class="panel-head"><h2>Models &amp; effort levels</h2><span id="workPricingNote" class="muted small">API pricing · USD / 1M tokens</span></header>
+<table class="work-model-table"><thead><tr><th>Model / Effort</th><th>Solved</th><th>Sessions</th><th>Input (cached)</th><th>Output</th><th>Est. API cost</th><th>Cost / fn</th></tr></thead><tbody id="modelUsageBody"></tbody></table>
+<p class="pad muted small">Grouped by canonical model and effort level across all sessions. Solved counts are deduplicated per model and per effort. Input tokens include cached tokens; API cost uses verified provider API rates (editable below).</p>
+</article>
+<article class="panel activity-panel"><header class="panel-head"><h2>Replay efficiency</h2></header>
+<table><tbody id="metricsBody"></tbody></table>
+<p class="pad muted small">Throughput counts first passes in the last hour. First-pass rate covers all attempted functions. Local share covers recorded first passes. Timings and cache hits use instrumented attempts. Usage includes all tracked roles per distinct linked solver completion.</p></article>
+<details class="panel pad" id="workRatesDetails"><summary>API pricing rates · USD per million tokens <span id="workRatesSummary" class="muted small"></span></summary>
+<p class="muted small">Pre-populated with current provider API rates (uncached input / cached input / output per 1M tokens). Edit any model to override, or reset to official API defaults.</p>
+<form id="ratesForm"><div id="rateFields"></div><div class="panel-actions"><button type="submit" class="primary">Save rates</button><button type="button" id="resetRatesBtn" class="secondary">Reset to API defaults</button></div></form></details>
+<details class="panel activity-panel" id="workAgentsDetails"><summary class="pad">Per-agent breakdown <span id="workAgentsSummary" class="muted small"></span></summary>
+<table><thead><tr><th>Agent</th><th>Model</th><th>Effort</th><th>Sessions</th><th>Functions</th><th>Input</th><th>Cached input</th><th>Output</th><th>Est. cost</th></tr></thead><tbody id="usageBody"></tbody></table></details>
+<details class="panel activity-panel" id="workCompletedDetails"><summary class="pad">Completed functions <span id="workCompletedSummary" class="muted small"></span></summary>
+<p class="pad muted small">Includes finished solver sessions linked by replay ID and time. Batch usage is split evenly among verified functions. Repeat passes are combined per agent, model and effort. Shared work stays in model totals.</p>
+<table><thead><tr><th>Function</th><th>Agent</th><th>Model</th><th>Effort</th><th>Input</th><th>Cached input</th><th>Output</th><th>Est. cost</th></tr></thead><tbody id="workBody"></tbody></table></details></section>
 <section id="agents" hidden>
+<article class="panel pad" id="duetCard">
+<div class="diff-head"><h2>Claude Duet Remote MCP Connector</h2><div class="panel-actions"><span id="duetStatusBadge" class="muted small">Loading…</span><button id="duetToggleBtn" type="button" class="primary">Start Duet MCP</button><button id="duetRotateBtn" type="button" class="secondary">Rotate token</button></div></div>
+<p class="muted small">Runs an isolated, sandboxed Streamable HTTP MCP server on loopback (<code>127.0.0.1:43720</code>) with zero shell/file access so Claude Duet can use your weekly Duet credits to claim, rename, translate, and replay-verify functions live.</p>
+<div class="duet-grid">
+<label>1. Start HTTPS tunnel (run in a terminal)<div class="duet-copy-row"><input id="duetTunnelCmd" readonly><button id="duetCopyTunnelBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>2. Append this secret path to your tunnel HTTPS URL in Claude → Settings → Connectors → Add custom connector<div class="duet-copy-row"><input id="duetPathSuffix" readonly><button id="duetCopyPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+</div>
+<details class="duet-prompt-wrap"><summary>3. Ready-to-paste Claude Duet background task prompt</summary><textarea id="duetPromptBox" rows="7" readonly></textarea><div class="panel-actions"><button id="duetCopyPromptBtn" type="button" class="ghost small-btn">Copy Duet prompt</button><span id="duetMeta" class="muted small"></span></div></details>
+</article>
+<article class="panel pad"><h2>Model presets</h2>
+<p class="muted small">Save a model once, then choose it under Provider for any agent. Keys are stored unencrypted in a private file in your user configuration directory.</p>
+<form id="presetForm">
+<label>Saved preset<select id="presetId"><option value="">New preset</option></select></label>
+<label>Preset name<input required maxlength="60" id="presetName" placeholder="Main solver"></label>
+<label>Provider<select id="presetKind"><option value="claude">Claude Code CLI</option><option value="agy">Antigravity CLI (Google)</option><option value="openrouter">OpenRouter API</option><option value="api">Compatible API</option><option value="ollama">Ollama API</option></select></label>
+<label>Model ID<input required id="presetModel" maxlength="191"></label>
+<label id="baseLabel">Base URL<input id="presetBase" type="url" placeholder="https://example.com/v1"></label>
+<label>API key<input id="presetKey" type="password" autocomplete="new-password" maxlength="4096"></label>
+<label id="clearLabel"><input id="presetClear" type="checkbox"> Clear saved key</label>
+<div><button>Save preset</button> <button id="deletePreset" type="button" class="secondary">Delete</button></div>
+</form><output id="presetNotice" role="status"></output></article>
+<article class="panel pad" id="architectCard">
+<div class="diff-head">
+  <div class="diff-title-wrap"><h2>CEGAR Architect</h2><span id="archStatePill" class="work-pill">Stopped</span></div>
+  <div class="panel-actions">
+    <button id="archStartBtn" type="button" class="primary">Start Architect</button>
+    <button id="archStopBtn" type="button" class="secondary" disabled>Stop Architect</button>
+    <button id="archStepBtn" type="button" class="secondary" title="Run a single 4-gate improvement round on the top blocked cluster">Run 1 round</button>
+  </div>
+</div>
+<p class="muted small">Standalone 2-stage fixture-improvement loop — runs independently of the solver team. <strong>Stage 1 (Scout)</strong> triages raw traces cheaply and writes a diagnostic brief (or skips unfixable clusters at $0 Engineer cost). <strong>Stage 2 (Engineer)</strong> writes a minimal rule in <code>cegar_rules.py</code>, runs 4-gate verification (with 1-shot Gate-2 self-repair), hot-swaps live, and re-probes blocked functions.</p>
+<div class="arch-status-bar"><span id="archPhaseText" class="muted small">Stopped</span><span id="archStatsText" class="muted small"></span></div>
+<form id="architectForm" class="arch-form-wrap">
+  <div class="arch-stage-row">
+    <span class="arch-stage-tag">Stage 1 · Scout</span>
+    <label>Provider<select id="archScoutProvider"></select></label>
+    <label>Model ID<input id="archScoutModel" placeholder="Auto (cheapest configured)"></label>
+    <label>Effort<select id="archScoutEffort"></select></label>
+  </div>
+  <div class="arch-stage-row">
+    <span class="arch-stage-tag eng">Stage 2 · Engineer</span>
+    <label>Provider<select id="archProvider"></select></label>
+    <label>Model ID<input id="archModel" placeholder="Auto (strongest configured)"></label>
+    <label>Effort<select id="archEffort"></select></label>
+  </div>
+  <div class="arch-form">
+    <label>Cooldown<select id="archInterval"><option value="15">Continuous (15s)</option><option value="60">60s</option><option value="120" selected>2 min</option><option value="300">5 min</option><option value="600">10 min</option></select></label>
+    <label>Cluster filter (optional)<input id="archCluster" placeholder="Auto highest-yield cluster"></label>
+    <div><button type="submit" id="archSaveBtn">Save config</button></div>
+  </div>
+</form>
+<output id="archNotice" role="status" class="muted small"></output>
+<details class="duet-prompt-wrap" id="archLogDetails"><summary>Live activity log &amp; recent rounds <span id="archHistoryCount" class="muted small"></span></summary>
+  <pre id="archLog" class="arch-log">No architect activity yet.</pre>
+  <div class="activity-panel"><table><thead><tr><th>Time</th><th>Cluster</th><th>Scout → Engineer</th><th>Status</th><th>Unlocks</th><th>Note</th></tr></thead><tbody id="archHistoryBody"></tbody></table></div>
+</details>
+</article>
 <section class="ag-apps" aria-labelledby="agAppsH">
-<div class="ag-apps-head"><h2 id="agAppsH">Project team</h2><button id="saveTeam">Save team</button></div>
+<div class="ag-apps-head"><h2 id="agAppsH">Solver team</h2><button id="saveTeam">Save team</button></div>
+<label for="sessionLimit">Maximum functions per solver session</label>
+<select id="sessionLimit"></select>
+<p class="pad">Solvers receive replay-verified open fixtures via deterministic local dispatch — no legacy orchestrator or tooler required. Manual API entries use environment credentials. Automatic model routing applies to Codex slots.</p>
+<label><input id="autoRoute" type="checkbox"> Choose among roster models for automatic-effort slots using historical cost per pass, or tokens when rates are missing</label>
+<p class="muted small">Each assigned target counts once, including failed or blocked attempts. A new assignment starts a fresh session.</p>
 <datalist id="choices"></datalist><div class="ag-grid" id="agList"></div>
 <button class="secondary" id="addSolver">Add solver</button></section>
-<article class="panel pad"><h2>Solver assignments</h2><form id="assign"><label for="slot">Solver</label><select id="slot"></select>
-<label for="task">Task</label><textarea id="task" required maxlength="4096" placeholder="Function or replay objective"></textarea><button>Queue assignment</button></form>
-<div id="jobs"></div></article>
-<article class="panel pad"><h2>Blocker queue</h2><div id="queue"></div></article></section><p role="status" aria-live="polite" id="notice"></p></main></div></div><script src="/app.js"></script></html>
+<article class="panel pad"><h2>Manual solver assignment</h2><form id="assign"><label for="slot">Solver</label><select id="slot"></select>
+<label for="task">Task</label><textarea id="task" required maxlength="4096" placeholder="func_0000B310 and optional replay objective"></textarea><button>Queue assignment</button></form>
+<div id="jobs"></div></article></section><p role="status" aria-live="polite" id="notice"></p></main></div></div><script src="/app.js"></script></html>
