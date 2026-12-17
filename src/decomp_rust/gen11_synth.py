@@ -1,0 +1,1113 @@
+"""Generation-11 synthesis: live register-snapshot Z3, trampoline parity flipping,
+pointer-valued mock returns, multi-branch path-constrained Z3, dead post-deref null-check
+pruning, and SIMD mask lane probing.
+
+Builds cleanly on gen10_synth without modifying gen6/gen7/gen8/gen9/gen10 — guaranteeing
+zero revision drift on all existing fixtures.
+"""
+from __future__ import annotations
+
+import json
+import random
+import struct
+import sys
+import threading
+from pathlib import Path
+
+from unicorn import UcError, x86_const as X
+
+if __package__:
+    from . import (
+        elf_image,
+        family_runtime as rt,
+        gen7_synth as g7,
+        gen8_synth as g8,
+        gen9_synth as g9,
+        gen10_synth as g10,
+        general_synth as gs,
+        ps4_nids,
+        vex_emu,
+    )
+else:
+    import elf_image, family_runtime as rt, gen7_synth as g7, gen8_synth as g8, gen9_synth as g9, gen10_synth as g10, general_synth as gs, ps4_nids, vex_emu
+
+modules = (sys.modules[__name__], g10, g9, g8, ps4_nids, g7, gs, vex_emu, elf_image, rt)
+
+ARENA_BASE = gs.ARENA_BASE
+OBJ_STRIDE = gs.OBJ_STRIDE
+MAX_OBJECTS = gs.MAX_OBJECTS
+TRAMPOLINE_BASE = gs.TRAMPOLINE_BASE
+TLS_DATA_BASE = gs.TLS_DATA_BASE
+TLS_DATA_SIZE = gs.TLS_DATA_SIZE
+INT_BITS = gs.INT_BITS
+FLOAT_BITS = gs.FLOAT_BITS
+GP_MAP = gs.GP_MAP
+GP_UC = gs.GP_UC
+MAX_ROOT_SIZE = g10.MAX_ROOT_SIZE
+require = gs.require
+negative = gs.negative
+check_type = gs.check_type
+_PLAN_LOCK = threading.Lock()
+
+try:
+    import z3
+except ImportError:
+    z3 = None
+
+_ALL_GP_UC = (
+    ("rax", X.UC_X86_REG_RAX), ("rbx", X.UC_X86_REG_RBX), ("rcx", X.UC_X86_REG_RCX), ("rdx", X.UC_X86_REG_RDX),
+    ("rsi", X.UC_X86_REG_RSI), ("rdi", X.UC_X86_REG_RDI), ("rbp", X.UC_X86_REG_RBP), ("rsp", X.UC_X86_REG_RSP),
+    ("r8", X.UC_X86_REG_R8), ("r9", X.UC_X86_REG_R9), ("r10", X.UC_X86_REG_R10), ("r11", X.UC_X86_REG_R11),
+    ("r12", X.UC_X86_REG_R12), ("r13", X.UC_X86_REG_R13), ("r14", X.UC_X86_REG_R14), ("r15", X.UC_X86_REG_R15),
+)
+
+_COND_JUMPS = frozenset({
+    "je", "jz", "jne", "jnz",
+    "jl", "jnge", "jle", "jng", "jg", "jnle", "jge", "jnl",
+    "jb", "jnae", "jc", "jbe", "jna", "ja", "jnbe", "jae", "jnb", "jnc",
+    "js", "jns",
+})
+
+
+def _find_dead_post_deref_edges(root_ops, edges):
+    """Detect mathematically impossible C++ `this`-adjustment null checks after a deref.
+
+    Example (func_00571030):
+      dec dword ptr [rdi + 8]
+      jne ...
+      add rdi, 8
+      add rdi, -8
+      je target   <-- impossible: rdi was already dereferenced at [rdi+8] without fault
+    """
+    dead = []
+    derefed_regs: set[str] = set()
+    jump_targets = {dst for _, dst in edges}
+    for i, op in enumerate(root_ops):
+        if op.address in jump_targets:
+            derefed_regs.clear()
+        m = op.mnemonic
+        # Track GP registers dereferenced as non-stack base pointer
+        for a in op.operands:
+            if a.type == 3 and a.mem.base and m != "lea":
+                bn = op.reg_name(a.mem.base)
+                canon = GP_MAP.get(bn, (None,))[0]
+                if canon and canon not in ("rsp", "rbp", "rip"):
+                    derefed_regs.add(canon)
+        # Pattern: `add reg, K ; add reg, -K ; je/jz target` (or `sub reg, K ; add reg, K ; je`)
+        if m in ("je", "jz") and op.operands and op.operands[0].type == 2 and i >= 2:
+            p1 = root_ops[i - 1]
+            p2 = root_ops[i - 2]
+            if (
+                p1.mnemonic in ("add", "sub")
+                and p2.mnemonic in ("add", "sub")
+                and len(p1.operands) == 2 and len(p2.operands) == 2
+                and p1.operands[0].type == 1 and p2.operands[0].type == 1
+                and p1.operands[1].type == 2 and p2.operands[1].type == 2
+            ):
+                r1 = GP_MAP.get(p1.reg_name(p1.operands[0].reg), (None,))[0]
+                r2 = GP_MAP.get(p2.reg_name(p2.operands[0].reg), (None,))[0]
+                v1 = p1.operands[1].imm * (-1 if p1.mnemonic == "sub" else 1)
+                v2 = p2.operands[1].imm * (-1 if p2.mnemonic == "sub" else 1)
+                if r1 and r1 == r2 and r1 in derefed_regs and (v1 + v2) == 0:
+                    edge = [op.address, op.operands[0].imm]
+                    if tuple(edge) in edges:
+                        dead.append(edge)
+        # Clear clobbered GP register
+        if m in ("mov", "movzx", "movsx", "movsxd", "lea", "pop", "xor") and op.operands and op.operands[0].type == 1:
+            dst = GP_MAP.get(op.reg_name(op.operands[0].reg), (None,))[0]
+            if dst:
+                derefed_regs.discard(dst)
+        elif m in ("call", "ret", "jmp"):
+            derefed_regs.clear()
+    return dead
+
+
+def plan(image, name, size=None, *, force_mock=()):
+    """Plan a generation-11 fixture (gen-10 + dead post-deref null-check edge pruning)."""
+    spec = g10.plan(image, name, size, force_mock=force_mock)
+    elf = elf_image.ElfImage.cached(image)
+    _, _, _, root_ops = elf.inspect(name, spec["size"], limit=MAX_ROOT_SIZE)
+    edges = set(map(tuple, spec["contract"]["edges"]))
+    dead_edges = _find_dead_post_deref_edges(root_ops, edges)
+    if dead_edges:
+        spec["contract"]["dead_edges"] = sorted(dead_edges)
+    spec["generation"] = 11
+    return spec
+
+
+class Guest11(g10.Guest10):
+    """Extended Guest10 with opt-in per-PC live GP register snapshots for concolic solving."""
+
+    def __init__(self, image, spec, lib=None, *, replacements=None):
+        self.snap_pcs: set[int] = set()
+        self.pc_reg_snaps: dict[int, dict[str, int]] = {}
+        super().__init__(image, spec, lib, replacements=replacements)
+
+    def play(self, case, poison=31, observe=False, invert_stack=False):
+        self.pc_reg_snaps = {}
+        return super().play(case, poison=poison, observe=observe, invert_stack=invert_stack)
+
+    def trace(self, vm, pc, size, data):
+        if self.snap_pcs and pc in self.snap_pcs:
+            # Capture live GP registers right before executing this instruction
+            self.pc_reg_snaps[pc] = {name: vm.reg_read(reg) for name, reg in _ALL_GP_UC}
+        super().trace(vm, pc, size, data)
+
+
+def _eval_concrete_mem_addr(op, mop, reg_snap: dict[str, int] | None):
+    """Evaluate exact memory address [base + index*scale + disp] using live Unicorn register snapshot."""
+    if not reg_snap:
+        return None
+    addr = mop.mem.disp
+    if mop.mem.base:
+        bn = op.reg_name(mop.mem.base)
+        if bn == "rip":
+            addr += op.address + op.size
+        else:
+            canon = GP_MAP.get(bn, (None,))[0]
+            if not canon or canon not in reg_snap:
+                return None
+            addr += reg_snap[canon]
+    if mop.mem.index:
+        iname = op.reg_name(mop.mem.index)
+        canon = GP_MAP.get(iname, (None,))[0]
+        if not canon or canon not in reg_snap:
+            return None
+        addr += reg_snap[canon] * (mop.mem.scale or 1)
+    return addr & ((1 << 64) - 1)
+
+
+def _branch_z3_cond(fkind, lhs, rhs, bits, br_m):
+    if fkind == "test":
+        res_and = lhs & rhs
+        zero = z3.BitVecVal(0, bits)
+        return {
+            "je": res_and == zero, "jz": res_and == zero,
+            "jne": res_and != zero, "jnz": res_and != zero,
+            "js": res_and < zero, "jns": res_and >= zero,
+            "jle": res_and <= zero, "jng": res_and <= zero,
+            "jg": res_and > zero, "jnle": res_and > zero,
+        }.get(br_m)
+    return {
+        "je": lhs == rhs, "jz": lhs == rhs,
+        "jne": lhs != rhs, "jnz": lhs != rhs,
+        "jl": lhs < rhs, "jnge": lhs < rhs,
+        "jle": lhs <= rhs, "jng": lhs <= rhs,
+        "jg": lhs > rhs, "jnle": lhs > rhs,
+        "jge": lhs >= rhs, "jnl": lhs >= rhs,
+        "jb": z3.ULT(lhs, rhs), "jnae": z3.ULT(lhs, rhs), "jc": z3.ULT(lhs, rhs),
+        "jbe": z3.ULE(lhs, rhs), "jna": z3.ULE(lhs, rhs),
+        "ja": z3.UGT(lhs, rhs), "jnbe": z3.UGT(lhs, rhs),
+        "jae": z3.UGE(lhs, rhs), "jnb": z3.UGE(lhs, rhs), "jnc": z3.UGE(lhs, rhs),
+        "js": (lhs - rhs) < z3.BitVecVal(0, bits),
+        "jns": (lhs - rhs) >= z3.BitVecVal(0, bits),
+    }.get(br_m)
+
+
+def _z3_solve_branch_flips11(
+    ref: Guest11,
+    op_by_pc: dict,
+    parent_case: dict,
+    parent_trace: list[int],
+    missing_edges: set[tuple[int, int]],
+    gp_types: list[str],
+    links: dict,
+    slot_by_addr: dict,
+    _writable_addr,
+    fresh_arena_ptr: int,
+):
+    """Gen-11 snapshot-backed multi-branch Z3 + pointer-mock + float/SIMD frontier solver."""
+    if z3 is None or not missing_edges or not parent_trace:
+        return []
+
+    last_idx = {}
+    for idx, pc in enumerate(parent_trace):
+        last_idx[pc] = idx
+
+    # Collect frontier targets present in parent_trace (up to 6 per parent)
+    frontier_items = []
+    snap_pcs: set[int] = set()
+    for src_pc, want_dst in sorted(missing_edges):
+        pos = last_idx.get(src_pc)
+        if pos is None:
+            continue
+        br_op = op_by_pc.get(src_pc)
+        if not br_op or not br_op.operands or br_op.operands[0].type != 2 or br_op.mnemonic not in _COND_JUMPS:
+            continue
+        start = max(0, pos - 24)
+        slice_pcs = parent_trace[start : pos + 1]
+        frontier_items.append((src_pc, want_dst, pos, br_op, slice_pcs))
+        snap_pcs.update(slice_pcs)
+        if len(frontier_items) >= 6:
+            break
+
+    if not frontier_items:
+        return []
+
+    # Single replay of parent_case to snapshot live GP registers at every slice PC!
+    ref.snap_pcs = snap_pcs
+    try:
+        ref.play(parent_case, poison=31, observe=False)
+        snaps = dict(ref.pc_reg_snaps)
+    except (UcError, ValueError):
+        snaps = {}
+    finally:
+        ref.snap_pcs = set()
+
+    arg_regs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
+    gp_reg_to_arg = {arg_regs[j]: (j, t) for j, t in enumerate(gp_types[:6]) if t != "ptr"}
+    ptr_bases = {arg_regs[j]: parent_case["args"][j] for j, t in enumerate(gp_types[:6]) if t == "ptr" and parent_case["args"][j]}
+    fl_types = [t for t in ref.sig["args"] if t in FLOAT_BITS]
+
+    results = []
+    for src_pc, want_dst, pos, br_op, slice_pcs in frontier_items:
+        want_taken = (want_dst == br_op.operands[0].imm)
+
+        # Build slice allowing up to 2 prior conditional branches (for path-constrained Z3!)
+        # and stopping at ret / indirect jmp / non-mock call.
+        clean_steps = []  # list of (op, next_pc_in_trace)
+        prior_cond_count = 0
+        for idx in range(pos - 1, max(-1, pos - 25), -1):
+            pc = parent_trace[idx]
+            nxt = parent_trace[idx + 1]
+            op = op_by_pc.get(pc)
+            if not op or op.mnemonic == "ret":
+                break
+            if op.mnemonic == "jmp":
+                continue
+            if op.mnemonic in _COND_JUMPS:
+                if prior_cond_count >= 2:
+                    break
+                prior_cond_count += 1
+                clean_steps.append((op, nxt))
+                continue
+            if op.mnemonic.startswith("j"):
+                break
+            if op.mnemonic == "call":
+                if op.operands and op.operands[0].type == 2 and op.operands[0].imm in ref.mock_addrs:
+                    clean_steps.append((op, nxt))
+                break
+            clean_steps.append((op, nxt))
+        clean_steps.reverse()
+        if not clean_steps:
+            continue
+
+        # --- Fast path A: Float scalar compare (ucomiss/comiss/ucomisd/comisd) ---
+        last_op = clean_steps[-1][0]
+        if last_op.mnemonic in ("ucomiss", "vucomiss", "comiss", "vcomiss", "ucomisd", "vucomisd", "comisd", "vcomisd"):
+            is_f64 = last_op.mnemonic.endswith("sd")
+            w = 8 if is_f64 else 4
+            probe_vals = (
+                [struct.unpack("<Q", struct.pack("<d", v))[0] for v in (-1e4, -10.0, -1.0, 0.0, 1.0, 10.0, 1e4)]
+                if is_f64 else
+                [struct.unpack("<I", struct.pack("<f", v))[0] for v in (-1e4, -10.0, -1.0, 0.0, 1.0, 10.0, 1e4)]
+            )
+            fl_idx = None
+            mem_target = None
+            for operand in last_op.operands:
+                if operand.type == 1:
+                    rn = last_op.reg_name(operand.reg)
+                    if rn.startswith("xmm") and rn[3:].isdigit():
+                        k = int(rn[3:])
+                        if k < len(fl_types):
+                            fl_idx = k
+                elif operand.type == 3:
+                    maddr = _eval_concrete_mem_addr(last_op, operand, snaps.get(last_op.address))
+                    if maddr is not None and maddr not in links and maddr not in slot_by_addr and _writable_addr(maddr, w):
+                        mem_target = (maddr, w)
+            # Also check preceding movss/vmovss/movsd/vmovsd memory load into compared xmm reg
+            if mem_target is None:
+                for prev_op, _ in reversed(clean_steps[-5:]):
+                    if prev_op.mnemonic in ("movss", "vmovss", "movsd", "vmovsd") and len(prev_op.operands) >= 2 and prev_op.operands[-1].type == 3:
+                        maddr = _eval_concrete_mem_addr(prev_op, prev_op.operands[-1], snaps.get(prev_op.address))
+                        if maddr is not None and maddr not in links and maddr not in slot_by_addr and _writable_addr(maddr, w):
+                            mem_target = (maddr, w)
+                            break
+            if fl_idx is not None:
+                for pv in probe_vals:
+                    results.append((("f11", src_pc, want_dst, fl_idx, pv), (parent_case, None, None, None, {fl_idx: pv})))
+            if mem_target is not None:
+                maddr, mw = mem_target
+                for pv in probe_vals:
+                    results.append((("fm11", src_pc, want_dst, maddr, pv), (parent_case, [[maddr, mw, pv]], None, None, None)))
+            if fl_idx is not None or mem_target is not None:
+                continue
+
+        # --- Fast path B: SIMD mask branch (vmovmskps/movmskps/vptest/ptest) ---
+        if any(op.mnemonic in ("movmskps", "vmovmskps", "movmskpd", "vmovmskpd", "ptest", "vptest") for op, _ in clean_steps[-4:]):
+            vec_addrs = []
+            for prev_op, _ in reversed(clean_steps[-10:]):
+                for a in prev_op.operands:
+                    if a.type == 3:
+                        maddr = _eval_concrete_mem_addr(prev_op, a, snaps.get(prev_op.address))
+                        if maddr is not None and maddr not in links and maddr not in slot_by_addr and _writable_addr(maddr, 16):
+                            if maddr not in vec_addrs:
+                                vec_addrs.append(maddr)
+                if len(vec_addrs) >= 2:
+                    break
+            vec_patterns = (
+                (-100.0, -100.0, -100.0, -100.0),
+                (0.0, 0.0, 0.0, 0.0),
+                (100.0, 100.0, 100.0, 100.0),
+                (-1.0, 1.0, -1.0, 1.0),
+                (1e5, 1e5, 1e5, 1e5),
+            )
+            for maddr in vec_addrs:
+                for vp in vec_patterns:
+                    raw = struct.pack("<4f", *vp)
+                    lo_q, hi_q = struct.unpack("<QQ", raw)
+                    results.append((
+                        ("v11", src_pc, want_dst, maddr, lo_q),
+                        (parent_case, [[maddr, 8, lo_q], [maddr + 8, 8, hi_q]], None, None, None),
+                    ))
+            if vec_addrs:
+                continue
+
+        # --- Main path: Snapshot-backed Multi-Branch Z3 Bit-Vector Concolic Solver ---
+        sym_args = {}   # j -> (BitVec(64), width_bits)
+        sym_mems = {}   # (addr, width) -> BitVec(64)
+        sym_mocks = {}  # slot_idx -> BitVec(64)
+        regs = {}       # canonical GP name -> BitVec(64)
+        path_constraints = []
+
+        def get_reg(op, rname, size_bytes):
+            canon = GP_MAP.get(rname, (None,))[0]
+            if not canon:
+                return None
+            if canon not in regs:
+                if canon in gp_reg_to_arg and len(clean_steps) <= 10 and pos < 14:
+                    j, t = gp_reg_to_arg[canon]
+                    v = z3.BitVec(f"arg_{j}", 64)
+                    sym_args[j] = (v, INT_BITS[t])
+                    regs[canon] = v
+                elif canon in ptr_bases and pos < 14:
+                    regs[canon] = z3.BitVecVal(ptr_bases[canon], 64)
+                else:
+                    # Fall back to exact snapshotted concrete register value at this PC!
+                    rsnap = snaps.get(op.address)
+                    if rsnap and canon in rsnap:
+                        # If this register is an entry integer arg whose concrete value still equals parent_case["args"][j],
+                        # symbolize it as arg_j so Z3 can flip integer args even after prologue instructions!
+                        if canon in gp_reg_to_arg:
+                            j, t = gp_reg_to_arg[canon]
+                            mask = (1 << INT_BITS[t]) - 1
+                            if (rsnap[canon] & mask) == (parent_case["args"][j] & mask):
+                                v = z3.BitVec(f"arg_{j}", 64)
+                                sym_args[j] = (v, INT_BITS[t])
+                                regs[canon] = v
+                            else:
+                                regs[canon] = z3.BitVecVal(rsnap[canon], 64)
+                        else:
+                            regs[canon] = z3.BitVecVal(rsnap[canon], 64)
+                    else:
+                        return None
+            val = regs[canon]
+            bits = size_bytes * 8
+            if bits < 64:
+                return z3.ZeroExt(64 - bits, z3.Extract(bits - 1, 0, val))
+            return val
+
+        def set_reg(rname, size_bytes, val):
+            canon = GP_MAP.get(rname, (None,))[0]
+            if not canon or val is None:
+                return
+            if size_bytes == 4:
+                regs[canon] = z3.ZeroExt(32, z3.Extract(31, 0, val))
+            elif size_bytes == 8:
+                regs[canon] = val
+            else:
+                bits = size_bytes * 8
+                prev = regs.get(canon, z3.BitVecVal(0, 64))
+                regs[canon] = (
+                    (prev & z3.BitVecVal(~((1 << bits) - 1) & ((1 << 64) - 1), 64))
+                    | z3.ZeroExt(64 - bits, z3.Extract(bits - 1, 0, val))
+                )
+
+        def read_op(op, a):
+            if a.type == 1:
+                return get_reg(op, op.reg_name(a.reg), a.size)
+            if a.type == 2:
+                return z3.BitVecVal(a.imm & ((1 << 64) - 1), 64)
+            if a.type == 3:
+                maddr = _eval_concrete_mem_addr(op, a, snaps.get(op.address))
+                if maddr is None or maddr in links or maddr in slot_by_addr or not _writable_addr(maddr, a.size):
+                    return None
+                # Avoid symbolizing stack slots ([rsp/rbp]) directly since writes only target arena/globals/TLS
+                if a.size not in (1, 2, 4, 8):
+                    return None
+                key = (maddr, a.size)
+                if key not in sym_mems:
+                    sym_mems[key] = z3.BitVec(f"mem_{maddr:x}_{a.size}", 64)
+                bits = a.size * 8
+                v = sym_mems[key]
+                return z3.ZeroExt(64 - bits, z3.Extract(bits - 1, 0, v)) if bits < 64 else v
+            return None
+
+        flags_cmp = None
+        for op, nxt_pc in clean_steps:
+            m = op.mnemonic
+            a = op.operands
+            if m in _COND_JUMPS and a and a[0].type == 2:
+                if flags_cmp is not None:
+                    fkind, lhs, rhs, bits = flags_cmp
+                    c_prior = _branch_z3_cond(fkind, lhs, rhs, bits, m)
+                    if c_prior is not None:
+                        was_taken = (nxt_pc == a[0].imm)
+                        path_constraints.append(c_prior if was_taken else z3.Not(c_prior))
+                continue
+            if m == "call" and a and a[0].type == 2 and a[0].imm in ref.mock_addrs:
+                slot_idx, _is_imp = ref.mock_addrs[a[0].imm]
+                v = z3.BitVec(f"mock_{slot_idx}", 64)
+                sym_mocks[slot_idx] = v
+                regs["rax"] = v
+            elif m == "mov" and len(a) == 2 and a[0].type == 1:
+                set_reg(op.reg_name(a[0].reg), a[0].size, read_op(op, a[1]))
+            elif m == "movzx" and len(a) == 2 and a[0].type == 1:
+                v = read_op(op, a[1])
+                if v is not None:
+                    bits = a[1].size * 8
+                    v = z3.ZeroExt(64 - bits, z3.Extract(bits - 1, 0, v))
+                set_reg(op.reg_name(a[0].reg), a[0].size, v)
+            elif m in ("movsx", "movsxd") and len(a) == 2 and a[0].type == 1:
+                v = read_op(op, a[1])
+                if v is not None:
+                    bits = a[1].size * 8
+                    v = z3.SignExt(64 - bits, z3.Extract(bits - 1, 0, v))
+                set_reg(op.reg_name(a[0].reg), a[0].size, v)
+            elif m == "lea" and len(a) == 2 and a[0].type == 1 and a[1].type == 3:
+                mop = a[1]
+                res = z3.BitVecVal(mop.mem.disp & ((1 << 64) - 1), 64)
+                ok_lea = True
+                if mop.mem.base:
+                    bv = get_reg(op, op.reg_name(mop.mem.base), 8)
+                    if bv is None:
+                        ok_lea = False
+                    else:
+                        res = res + bv
+                if ok_lea and mop.mem.index:
+                    iv = get_reg(op, op.reg_name(mop.mem.index), 8)
+                    if iv is None:
+                        ok_lea = False
+                    else:
+                        res = res + iv * z3.BitVecVal(mop.mem.scale or 1, 64)
+                if ok_lea:
+                    set_reg(op.reg_name(a[0].reg), a[0].size, res)
+            elif m in ("add", "sub", "and", "or", "xor", "shl", "shr", "sar", "imul") and len(a) == 2 and a[0].type == 1:
+                if m == "xor" and a[1].type == 1 and op.reg_name(a[0].reg) == op.reg_name(a[1].reg):
+                    bits = a[0].size * 8
+                    z0 = z3.BitVecVal(0, 64)
+                    set_reg(op.reg_name(a[0].reg), a[0].size, z0)
+                    flags_cmp = ("cmp", z3.BitVecVal(0, bits), z3.BitVecVal(0, bits), bits)
+                    continue
+                v0 = read_op(op, a[0])
+                v1 = read_op(op, a[1])
+                if v0 is not None and v1 is not None:
+                    bits = a[0].size * 8
+                    x = z3.Extract(bits - 1, 0, v0)
+                    y = z3.Extract(bits - 1, 0, v1)
+                    if m == "add": r = x + y
+                    elif m == "sub": r = x - y
+                    elif m == "and": r = x & y
+                    elif m == "or": r = x | y
+                    elif m == "xor": r = x ^ y
+                    elif m == "shl": r = x << (y & (bits - 1))
+                    elif m == "shr": r = z3.LShR(x, y & (bits - 1))
+                    elif m == "sar": r = x >> (y & (bits - 1))
+                    else: r = x * y
+                    r64 = z3.ZeroExt(64 - bits, r) if bits < 64 else r
+                    set_reg(op.reg_name(a[0].reg), a[0].size, r64)
+                    if m in ("add", "sub", "and", "or", "xor"):
+                        flags_cmp = ("cmp", r, z3.BitVecVal(0, bits), bits)
+            elif m in ("inc", "dec", "neg", "not") and len(a) == 1 and a[0].type == 1:
+                v0 = read_op(op, a[0])
+                if v0 is not None:
+                    bits = a[0].size * 8
+                    x = z3.Extract(bits - 1, 0, v0)
+                    r = x + 1 if m == "inc" else (x - 1 if m == "dec" else (-x if m == "neg" else ~x))
+                    r64 = z3.ZeroExt(64 - bits, r) if bits < 64 else r
+                    set_reg(op.reg_name(a[0].reg), a[0].size, r64)
+                    if m in ("inc", "dec", "neg"):
+                        flags_cmp = ("cmp", r, z3.BitVecVal(0, bits), bits)
+            elif m == "cmp" and len(a) == 2:
+                v0 = read_op(op, a[0])
+                v1 = read_op(op, a[1])
+                if v0 is not None and v1 is not None:
+                    bits = a[0].size * 8
+                    flags_cmp = ("cmp", z3.Extract(bits - 1, 0, v0), z3.Extract(bits - 1, 0, v1), bits)
+            elif m == "test" and len(a) == 2:
+                v0 = read_op(op, a[0])
+                v1 = read_op(op, a[1])
+                if v0 is not None and v1 is not None:
+                    bits = a[0].size * 8
+                    flags_cmp = ("test", z3.Extract(bits - 1, 0, v0), z3.Extract(bits - 1, 0, v1), bits)
+            elif m == "bt" and len(a) == 2:
+                v0 = read_op(op, a[0])
+                v1 = read_op(op, a[1])
+                if v0 is not None and v1 is not None:
+                    bits = a[0].size * 8
+                    bit_idx = z3.Extract(bits - 1, 0, v1) & (bits - 1)
+                    bit_val = z3.LShR(z3.Extract(bits - 1, 0, v0), bit_idx) & 1
+                    # bt sets CF = bit_val; jb/jc tests CF==1 (ULT(0, bit_val)), jae/jnb tests CF==0
+                    flags_cmp = ("cmp", z3.BitVecVal(0, bits), bit_val, bits)
+
+        if flags_cmp is None or (not sym_args and not sym_mems and not sym_mocks):
+            continue
+        fkind, lhs, rhs, bits = flags_cmp
+        cond = _branch_z3_cond(fkind, lhs, rhs, bits, br_op.mnemonic)
+        if cond is None:
+            continue
+
+        solver = z3.Solver()
+        solver.set("timeout", 120)
+        for j, (bv, wbits) in sym_args.items():
+            if wbits < 64:
+                solver.add(z3.Extract(63, wbits, bv) == 0)
+        for (maddr, mw), bv in sym_mems.items():
+            if mw < 8:
+                solver.add(z3.Extract(63, mw * 8, bv) == 0)
+        for pc_cond in path_constraints:
+            solver.add(pc_cond)
+        solver.add(cond if want_taken else z3.Not(cond))
+
+        sat = solver.check() == z3.sat
+        # If multi-branch path constraints over-constrained (e.g. a non-tracked intermediate), retry frontier-only
+        if not sat and path_constraints:
+            solver = z3.Solver()
+            solver.set("timeout", 80)
+            for j, (bv, wbits) in sym_args.items():
+                if wbits < 64:
+                    solver.add(z3.Extract(63, wbits, bv) == 0)
+            for (maddr, mw), bv in sym_mems.items():
+                if mw < 8:
+                    solver.add(z3.Extract(63, mw * 8, bv) == 0)
+            solver.add(cond if want_taken else z3.Not(cond))
+            sat = solver.check() == z3.sat
+
+        if sat:
+            model = solver.model()
+            ov_args = {}
+            for j, (bv, wbits) in sym_args.items():
+                val = model.evaluate(bv, model_completion=True)
+                if z3.is_bv_value(val):
+                    ov_args[j] = val.as_long() & ((1 << wbits) - 1)
+            ov_writes = []
+            has_64bit_nonzero_mem = False
+            for (maddr, mw), bv in sym_mems.items():
+                val = model.evaluate(bv, model_completion=True)
+                if z3.is_bv_value(val):
+                    iv = val.as_long() & ((1 << (8 * mw)) - 1)
+                    ov_writes.append([maddr, mw, iv])
+                    if mw == 8 and iv != 0:
+                        has_64bit_nonzero_mem = True
+            ov_tramp = {}
+            for slot_idx, bv in sym_mocks.items():
+                val = model.evaluate(bv, model_completion=True)
+                if z3.is_bv_value(val):
+                    ov_tramp[str(slot_idx)] = val.as_long() & ((1 << 64) - 1)
+
+            if ov_args or ov_writes or ov_tramp:
+                results.append((("z11", src_pc, want_dst), (parent_case, ov_writes or None, ov_tramp or None, ov_args or None, None)))
+
+            # Pointer-valued companion probes!
+            # 1) If a 64-bit memory field was solved to non-zero (e.g. `mov rbx, [r14+0x28]; test rbx, rbx; je`),
+            #    it's very likely dereferenced as a pointer -> also try writing fresh_arena_ptr there!
+            if has_64bit_nonzero_mem and fresh_arena_ptr:
+                ptr_writes = [
+                    [maddr, mw, fresh_arena_ptr if (mw == 8 and iv != 0) else iv]
+                    for maddr, mw, iv in ov_writes
+                ]
+                results.append((("z11p", src_pc, want_dst), (parent_case, ptr_writes, ov_tramp or None, ov_args or None, None)))
+
+            # 2) If a mocked callee's rax was solved to non-zero, ALSO try fresh_arena_ptr so dereferencing [rax+off] succeeds!
+            if sym_mocks and fresh_arena_ptr:
+                for slot_idx in sym_mocks:
+                    sk = str(slot_idx)
+                    if ov_tramp.get(sk, 0) != 0:
+                        ptr_tramp = dict(ov_tramp, **{sk: fresh_arena_ptr})
+                        results.append((("z11m", src_pc, want_dst, slot_idx), (parent_case, ov_writes or None, ptr_tramp, ov_args or None, None)))
+    return results
+
+
+def _flip_missing_tramp_parities(ref: Guest11, selected: list[dict], slots: list[dict], tramp_hits: set[int]):
+    """Clone passing cases with indirect-slot trampoline parity flipped (0 <-> 1) to satisfy want_tramps."""
+    want_tramps = {
+        TRAMPOLINE_BASE + (2 * k + p) * 0x1000
+        for k, sl in enumerate(slots)
+        if sl.get("kind", "indirect") == "indirect"
+        for p in (0, 1)
+    }
+    missing = sorted(want_tramps - tramp_hits)
+    if not missing:
+        return
+    for miss_addr in missing:
+        idx = (miss_addr - TRAMPOLINE_BASE) // 0x1000
+        slot_id = idx // 2
+        parity = idx % 2
+        opp_addr = TRAMPOLINE_BASE + (2 * slot_id + (1 - parity)) * 0x1000
+        slot_mem_addr = slots[slot_id]["addr"] if slot_id < len(slots) else None
+        for parent in list(selected):
+            # Look for any write holding opp_addr OR writing to slot_mem_addr
+            has_opp = any(w[1] == 8 and w[2] == opp_addr for w in parent["writes"])
+            if not has_opp and slot_mem_addr is None:
+                continue
+            writes = []
+            changed = False
+            for w in parent["writes"]:
+                if w[1] == 8 and (w[2] == opp_addr or (slot_mem_addr is not None and w[0] == slot_mem_addr)):
+                    writes.append([w[0], 8, miss_addr])
+                    changed = True
+                else:
+                    writes.append(list(w))
+            if not changed and slot_mem_addr is not None:
+                writes.append([slot_mem_addr, 8, miss_addr])
+                changed = True
+            if not changed:
+                continue
+            case = dict(
+                seed=parent["seed"] ^ 1,
+                zero_bg=parent["zero_bg"],
+                global_mode=parent["global_mode"],
+                args=list(parent["args"]),
+                floats=list(parent["floats"]),
+                writes=writes,
+                tramp_rets={k: (list(v) if isinstance(v, list) else v) for k, v in parent["tramp_rets"].items()},
+            )
+            try:
+                out, _ = ref.play(case, poison=31, observe=False)
+                tr = list(ref.trace_log)
+                hit_now = {ev[0] for ev in out[1] if ev[1] == "indirect"}
+                if miss_addr not in hit_now:
+                    continue
+                out2, _ = ref.play(case, poison=799, observe=False, invert_stack=True)
+                if out2 != out or ref.trace_log != tr:
+                    continue
+                selected.append(case)
+                tramp_hits.update(hit_now)
+                break
+            except (UcError, ValueError):
+                continue
+
+
+def discover11(ref: Guest11, spec, required, edges, cmov_wanted, root_ops):
+    """Gen-11 discovery: gen-9 + snapshot-backed multi-branch Z3 + pointer mocks + SIMD + tramp parity."""
+    selected, slots, rel_fields = g9.discover9(ref, spec, required, edges, cmov_wanted)
+    if not selected:
+        return selected, slots, rel_fields
+
+    # Measure coverage & tramp_hits reached so far
+    seen = set()
+    taken = set()
+    cmov_seen = set()
+    tramp_hits = set()
+    selected_traces = []
+    for case in selected:
+        try:
+            out, _ = ref.play(case, poison=31, observe=False)
+        except (UcError, ValueError):
+            selected_traces.append([])
+            continue
+        tr = list(ref.trace_log)
+        selected_traces.append(tr)
+        seen.update(tr)
+        taken.update(set(zip(tr, tr[1:])) & edges)
+        cmov_seen.update(ref.cmov_hits & cmov_wanted)
+        for ev in out[1]:
+            if ev[1] == "indirect":
+                tramp_hits.add(ev[0])
+
+    # Step A: Snapshot-backed multi-branch Z3 + pointer-mock + float/SIMD solving (up to 3 rounds)
+    if z3 is not None and (edges - taken):
+        op_by_pc = {o.address: o for o in root_ops}
+        gp_types = [t for t in ref.sig["args"] if t not in FLOAT_BITS]
+        slot_by_addr = {sl["addr"]: k for k, sl in enumerate(slots) if sl.get("kind", "indirect") == "indirect"}
+        links = {}
+        for c in selected:
+            for w in c["writes"]:
+                if w[1] == 8 and ARENA_BASE <= w[2] < ARENA_BASE + MAX_OBJECTS * OBJ_STRIDE:
+                    links[w[0]] = w[2]
+
+        # Allocate one clean spare arena object page for pointer-valued mock/field probes
+        spare_idx = min(MAX_OBJECTS - 1, max(12, len(ref.arena_pages) + 4))
+        fresh_arena_ptr = ARENA_BASE + spare_idx * OBJ_STRIDE
+        try:
+            ref.ensure_arena_page(fresh_arena_ptr & ~4095)
+        except (ValueError, UcError):
+            fresh_arena_ptr = 0
+
+        def _writable_addr(addr, width):
+            page = addr & ~4095
+            if ref.uses_tls and TLS_DATA_BASE <= addr <= TLS_DATA_BASE + TLS_DATA_SIZE - width:
+                return True
+            return page in ref.arena_pages or (page in ref.global_pages and ref.global_pages[page][1])
+
+        for _round in range(3):
+            missing_edges = edges - taken
+            if not missing_edges or len(selected) >= 128:
+                break
+            missing_pcs = {s for s, _ in missing_edges}
+            proposals = []
+            seen_keys = set()
+            for parent, tr in zip(selected, selected_traces):
+                if not (set(tr) & missing_pcs):
+                    continue
+                for key, item in _z3_solve_branch_flips11(
+                    ref, op_by_pc, parent, tr, missing_edges, gp_types, links, slot_by_addr, _writable_addr, fresh_arena_ptr
+                ):
+                    if key not in seen_keys:
+                        seen_keys.add(key)
+                        proposals.append(item)
+                if len(proposals) >= 20:
+                    break
+            if not proposals:
+                break
+            added_any = False
+            for parent, ov_w, ov_t, ov_a, ov_f in proposals:
+                writes = [list(w) for w in parent["writes"]]
+                if ov_w:
+                    ov_addrs = {w[0] for w in ov_w}
+                    writes = [w for w in writes if w[0] not in ov_addrs]
+                    writes.extend(ov_w)
+                args = list(parent["args"])
+                if ov_a:
+                    for j, v in ov_a.items():
+                        if 0 <= j < len(args):
+                            args[j] = v
+                floats = list(parent["floats"])
+                if ov_f:
+                    for j, v in ov_f.items():
+                        if 0 <= j < len(floats):
+                            floats[j] = v
+                tramp_rets = {k: (list(v) if isinstance(v, list) else v) for k, v in parent["tramp_rets"].items()}
+                if ov_t:
+                    for k, v in ov_t.items():
+                        tramp_rets[k] = v
+                case = dict(
+                    seed=parent["seed"],
+                    zero_bg=parent["zero_bg"],
+                    global_mode=parent["global_mode"],
+                    args=args,
+                    floats=floats,
+                    writes=writes,
+                    tramp_rets=tramp_rets,
+                )
+                try:
+                    # First play with observe=True so newly dereferenced pointer fields auto-map arena pages!
+                    out, _ = ref.play(case, poison=31, observe=True)
+                    tr = list(ref.trace_log)
+                    hits = set(zip(tr, tr[1:])) & edges
+                    chits = ref.cmov_hits & cmov_wanted
+                    if not ((hits - taken) or ((set(tr) & required) - seen) or (chits - cmov_seen)):
+                        continue
+                    out_c, _ = ref.play(case, poison=31, observe=False)
+                    tr_c = list(ref.trace_log)
+                    out2, _ = ref.play(case, poison=799, observe=False, invert_stack=True)
+                    if out2 != out_c or ref.trace_log != tr_c:
+                        continue
+                    seen.update(tr_c)
+                    taken.update(set(zip(tr_c, tr_c[1:])) & edges)
+                    cmov_seen.update(ref.cmov_hits & cmov_wanted)
+                    for ev in out_c[1]:
+                        if ev[1] == "indirect":
+                            tramp_hits.add(ev[0])
+                    selected.append(case)
+                    selected_traces.append(tr_c)
+                    added_any = True
+                except (UcError, ValueError):
+                    continue
+            if not added_any:
+                break
+
+    # Step B: Trampoline parity flipping post-pass!
+    _flip_missing_tramp_parities(ref, selected, slots, tramp_hits)
+
+    return selected, slots, rel_fields
+
+
+def execute(image, spec, lib=None):
+    name = spec["function"]
+    force_mock = tuple(spec["contract"].get("force_mock", ()))
+    built = plan(image, name, spec["size"], force_mock=force_mock)
+    require(
+        built == {k: v for k, v in spec.items() if k not in ("cases", "coverage")},
+        "Synthesis plan changed",
+    )
+
+    elf = elf_image.ElfImage.cached(image)
+    _, _, _, root_ops = elf.inspect(name, spec["size"], limit=MAX_ROOT_SIZE)
+    dead_pcs = set(spec["contract"].get("dead_pcs", []))
+    dead_edges = {tuple(e) for e in spec["contract"].get("dead_edges", [])}
+    required = {o.address for o in root_ops if o.mnemonic not in ("nop", "endbr64") and o.address not in dead_pcs}
+    edges = set(map(tuple, spec["contract"]["edges"])) - dead_edges
+    cmov_wanted = {(pc, bit) for pc in spec["contract"]["cmovs"] for bit in (0, 1)}
+
+    ref = Guest11(image, built, None)
+    if "cases" in spec:
+        cov = spec["coverage"]
+        gs._setup_guest_from_spec(ref, spec)
+        cases = spec["cases"]
+        slots_meta = cov["indirect_slots"]
+        mocks_meta = cov.get("mock_slots", [])
+        rel_fields = cov.get("discovered_fields", [])
+    else:
+        cases, slots, rel_fields = discover11(ref, built, required, edges, cmov_wanted, root_ops)
+        slots_meta = [dict(id=k, widths=sl["widths"]) for k, sl in enumerate(slots) if sl.get("kind", "indirect") == "indirect"]
+        mocks_meta = [
+            dict(id=k, name=sl["name"], address=sl["addr"], widths=sl["widths"], is_import=sl.get("is_import", False))
+            for k, sl in enumerate(slots)
+            if sl.get("kind") == "mock"
+        ]
+
+    rust = None
+    if lib:
+        rust = Guest11(image, built, lib)
+        for p in sorted(ref.arena_pages):
+            rust.ensure_arena_page(p)
+        for p in sorted(ref.global_pages):
+            rust.ensure_global_page(p)
+        for sl in slots_meta:
+            rust.install_slot(sl["id"], sl["widths"])
+        for mk in mocks_meta:
+            rust.install_mock(mk["address"], mk["id"], mk["widths"], is_import=mk.get("is_import", False))
+
+    seen = set()
+    taken = set()
+    cmov_seen = set()
+    targets = set()
+    tramp_hits = set()
+    call_count = 0
+    effect = False
+
+    for i, case in enumerate(cases):
+        out, observable = ref.play(case, poison=31, observe=False)
+        snaps1 = list(ref.event_stack_snaps)
+        trace = ref.trace_log
+        out2, _ = ref.play(case, poison=799, observe=False, invert_stack=True)
+        snaps2 = list(ref.event_stack_snaps)
+        require(out2 == out and ref.trace_log == trace, "Unmodeled entry state")
+        seen.update(trace)
+        taken.update(set(zip(trace, trace[1:])) & edges)
+        cmov_seen.update(ref.cmov_hits & cmov_wanted)
+        effect |= observable
+        for ev in out[1]:
+            if ev[1] in ("call", "indirect", "mock", "intrinsic"):
+                call_count += 1
+                targets.add(ev[0])
+                if ev[1] == "indirect":
+                    tramp_hits.add(ev[0])
+        if rust:
+            actual, _ = rust.play(case, poison=987, observe=False)
+            for a, b, label in zip(out, actual, ("return", "calls", "memory")):
+                if a != b:
+                    detail = gs._describe_mismatch(ref, built, case, label, a, b)
+                    raise ValueError(f"Generated mismatch in {label}, case {i}: {detail}")
+            gs._check_stack_snaps(snaps1, snaps2, rust.event_stack_snaps, f"Generated mismatch in calls, case {i}")
+
+    want_tramps = {TRAMPOLINE_BASE + (2 * sl["id"] + p) * 0x1000 for sl in slots_meta for p in (0, 1)}
+    visited_req = len(required & seen)
+    total_req = len(required)
+    covered_edges = len(taken) + len(cmov_seen)
+    total_edges = len(edges) + len(cmov_wanted)
+
+    full_ok = (
+        len(cases) >= 8
+        and required <= seen
+        and taken == edges
+        and cmov_seen == cmov_wanted
+        and want_tramps <= tramp_hits
+        and effect
+    )
+    partial_ok = (
+        not full_ok
+        and total_req > 0
+        and want_tramps <= tramp_hits
+        and effect
+        and (
+            (
+                spec["size"] >= g9.PARTIAL_MIN_SIZE
+                and len(cases) >= g9.PARTIAL_MIN_CASES
+                and (visited_req / total_req) >= g9.PARTIAL_MIN_INSN_RATIO
+                and (total_edges == 0 or (covered_edges / total_edges) >= g9.PARTIAL_MIN_EDGE_RATIO)
+            )
+            or (
+                g10.MED_PARTIAL_MIN_SIZE <= spec["size"] < g9.PARTIAL_MIN_SIZE
+                and len(cases) >= g10.MED_PARTIAL_MIN_CASES
+                and (visited_req / total_req) >= g10.MED_PARTIAL_MIN_INSN_RATIO
+                and (total_edges == 0 or (covered_edges / total_edges) >= g10.MED_PARTIAL_MIN_EDGE_RATIO)
+            )
+        )
+    )
+    require(full_ok or partial_ok, "Insufficient replay coverage")
+
+    coverage = dict(
+        cases=len(cases),
+        instructions=total_req,
+        visited=visited_req,
+        branches=covered_edges,
+        edges=total_edges,
+        calls=call_count,
+        targets=sorted(targets),
+        arena_pages=sorted(ref.arena_pages),
+        global_pages=sorted(ref.global_pages),
+        indirect_slots=slots_meta,
+        mock_slots=mocks_meta,
+        discovered_fields=rel_fields,
+    )
+    if partial_ok:
+        coverage["partial"] = True
+    built.update(cases=cases, coverage=coverage)
+    if "cases" in spec:
+        require(built == spec, "Coverage changed")
+    return built
+
+
+def stress(image, spec, lib, count=96):
+    require("cases" in spec and "coverage" in spec, "Stress replay requires a materialized generation-11 fixture")
+    ref = Guest11(image, spec, None)
+    rust = Guest11(image, spec, lib)
+    gs._setup_guest_from_spec(ref, spec)
+    gs._setup_guest_from_spec(rust, spec)
+
+    base_cases = spec["cases"]
+    gp_types = [t for t in ref.sig["args"] if t not in FLOAT_BITS]
+    fl_types = [t for t in ref.sig["args"] if t in FLOAT_BITS]
+    rng = random.Random(0xC0DEC0DE ^ int(spec["address"]))
+    tested = 0
+
+    for i in range(count):
+        src = base_cases[i % len(base_cases)]
+        args = list(src["args"])
+        for j, t in enumerate(gp_types):
+            if t != "ptr" and rng.random() < 0.7:
+                if rng.random() < 0.3:
+                    args[j] = (args[j] + rng.choice([-2, -1, 0, 1, 2, 4])) & ((1 << INT_BITS[t]) - 1)
+                else:
+                    args[j] = rng.getrandbits(INT_BITS[t])
+        floats = list(src["floats"])
+        for j, t in enumerate(fl_types):
+            if rng.random() < 0.7:
+                floats[j] = gs._float_bits(t, i + 100, j + rng.randrange(16))
+        writes = []
+        for w in src["writes"]:
+            addr, width, val = w[0], w[1], w[2]
+            if width == 8 and (ARENA_BASE <= val < ARENA_BASE + MAX_OBJECTS * OBJ_STRIDE or TRAMPOLINE_BASE <= val < TRAMPOLINE_BASE + 0x100000):
+                writes.append([addr, width, val])
+            elif rng.random() < 0.4:
+                writes.append([addr, width, rng.getrandbits(8 * width)])
+            else:
+                writes.append([addr, width, val])
+        tramp_rets = {}
+        for k, v in src["tramp_rets"].items():
+            if isinstance(v, list):
+                tramp_rets[k] = list(v)
+            elif ARENA_BASE <= v < ARENA_BASE + MAX_OBJECTS * OBJ_STRIDE:
+                tramp_rets[k] = v
+            elif rng.random() < 0.4:
+                tramp_rets[k] = rng.choice([0, 1, rng.getrandbits(32)])
+            else:
+                tramp_rets[k] = v
+        case = dict(
+            seed=90000 + i,
+            zero_bg=False,
+            global_mode=src["global_mode"],
+            args=args,
+            floats=floats,
+            writes=writes,
+            tramp_rets=tramp_rets,
+        )
+        try:
+            out, _ = ref.play(case, poison=31, observe=False)
+            snaps1 = list(ref.event_stack_snaps)
+            trace = ref.trace_log
+            out2, _ = ref.play(case, poison=799, observe=False, invert_stack=True)
+            snaps2 = list(ref.event_stack_snaps)
+            if out2 != out or ref.trace_log != trace:
+                continue
+        except (UcError, ValueError):
+            continue
+        actual, _ = rust.play(case, poison=987, observe=False)
+        for a, b, label in zip(out, actual, ("return", "calls", "memory")):
+            if a != b:
+                detail = gs._describe_mismatch(ref, spec, case, label, a, b)
+                raise ValueError(f"Stress mismatch in {label}, fuzz case {i}: {detail}")
+        gs._check_stack_snaps(snaps1, snaps2, rust.event_stack_snaps, f"Stress mismatch in calls, case {i}")
+        tested += 1
+
+    return dict(tested=tested, requested=count)
+
+
+def mixed_replay(image, spec, replacements):
+    require("cases" in spec and "coverage" in spec, "Mixed replay requires a materialized generation-11 fixture")
+    require(replacements, "No Rust replacements selected")
+    for rname in replacements:
+        require(rname in spec["routines"], f"Unknown routine in spec: {rname}")
+
+    ref = Guest11(image, spec, None)
+    mix = Guest11(image, spec, None, replacements=replacements)
+    gs._setup_guest_from_spec(ref, spec)
+    gs._setup_guest_from_spec(mix, spec)
+
+    for i, case in enumerate(spec["cases"]):
+        out, _ = ref.play(case, poison=31, observe=False)
+        snaps1 = list(ref.event_stack_snaps)
+        out2, _ = ref.play(case, poison=799, observe=False, invert_stack=True)
+        snaps2 = list(ref.event_stack_snaps)
+        require(out2 == out, "Unmodeled entry state")
+        actual, _ = mix.play(case, poison=987, observe=False)
+        for a, b, label in zip(out, actual, ("return", "calls", "memory")):
+            if a != b:
+                detail = gs._describe_mismatch(ref, spec, case, label, a, b)
+                raise ValueError(f"Mixed replay mismatch in {label}, case {i}: {detail}")
+        gs._check_stack_snaps(snaps1, snaps2, mix.event_stack_snaps, f"Mixed replay mismatch in calls, case {i}")
+
+    entries = {
+        rname: dict(
+            implementation="rust" if rname in replacements else "retail",
+            count=mix.entry_counts.get(rname, 0),
+        )
+        for rname in sorted(spec["routines"])
+    }
+    for rname in replacements:
+        require(entries[rname]["count"] > 0, f"Replaced routine {rname} was never entered during mixed replay")
+    return dict(
+        function=spec["function"],
+        kind="generated",
+        generation=11,
+        cases=len(spec["cases"]),
+        replaced=sorted(replacements),
+        entries=entries,
+        calls=spec["coverage"]["calls"],
+    )
+
+
+def synthesize(image, name, size=None):
+    spec = plan(image, name, size)
+    callees = tuple(sorted(k for k in spec["routines"] if k != name))
+    if callees and ((spec.get("size") or 0) > 512 or len(callees) >= 4):
+        spec = plan(image, name, size, force_mock=callees)
+        return execute(image, spec)
+    try:
+        return execute(image, spec)
+    except ValueError as exc:
+        if (
+            str(exc) in ("Insufficient replay coverage", "Unmodeled entry state")
+            and callees
+            and not spec["contract"].get("force_mock")
+        ):
+            spec2 = plan(image, name, size, force_mock=callees)
+            return execute(image, spec2)
+        raise
+
+
+if __name__ == "__main__":
+    if len(sys.argv) >= 2 and sys.argv[1] == "--stress":
+        count = int(sys.argv[2])
+        spec = json.loads(Path(sys.argv[3]).read_text())
+        report = stress(Path(sys.argv[4]).read_bytes(), spec, sys.argv[5], count=count)
+        print(json.dumps(report))
+    else:
+        spec = json.loads(Path(sys.argv[1]).read_text())
+        result = execute(Path(sys.argv[2]).read_bytes(), spec, *sys.argv[3:])
+        if "cases" in spec:
+            print(f"{len(result['cases'])} generated replays passed, {result['coverage']['calls']} traced calls")
+        else:
+            print(json.dumps(result))
