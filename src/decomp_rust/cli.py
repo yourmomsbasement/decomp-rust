@@ -1079,7 +1079,7 @@ def main():
     pl_cmd.add_argument("--auto-abi-fix",action="store_true",help="Attempt verified auto-repair of caller extern ABI mismatches")
     pl_cmd.add_argument("--skip-build",action="store_true",help="Run export & ABI audit only without rustc/rust-lld compilation")
     pl_cmd.add_argument("--bisect",default=None,help="Optional half-open symbol index range LO:HI for hybrid bisection")
-    pr_cmd=subs.add_parser("polish-readability",help="Run post-100% zero-token code readability pass, subsystem crate export, and optional solver refactor queue")
+    pr_cmd=subs.add_parser("polish-readability",help="Run post-100%% zero-token code readability pass, subsystem crate export, and optional solver refactor queue")
     pr_cmd.add_argument("--dest",type=Path,default=None,help="Output readable crate directory (default: <project>/readable-crate)")
     pr_cmd.add_argument("--queue-solvers",type=int,default=0,help="Optionally enqueue N lowest-readability verified functions for replay-gated solver refactoring")
     pr_cmd.add_argument("--max-score",type=int,default=55,help="Maximum readability score eligible for solver refactor queueing")
