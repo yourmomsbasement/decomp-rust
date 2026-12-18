@@ -2649,9 +2649,128 @@ def discover_cegar(image, spec, required, edges, cmov_wanted, root_ops):
     }
     if not (exercised_tramps <= tramp_hits):
         raise ValueError("CEGAR declined: missing indirect trampoline parity")
+    # 7. Populate exact `mock_out_writes` for any uninitialized stack out-parameter buffers
+    #    passed to mocked callees and subsequently read by retail (prevents retail-vs-Rust
+    #    stack-layout poison divergence on scalar/SIMD out-params that don't fault Unicorn).
+    _populate_uninit_stack_out_params(ref, selected)
     # Feed newly proven mock-callee profiles back into the Layer-1 Callee KB ($0 tokens)
     cegar_kb.record_success(spec, slots, selected)
     return selected, slots, rel_fields
+
+
+def _populate_uninit_stack_out_params(ref, selected: list[dict]) -> None:
+    """Detect stack out-parameter buffers passed to mocked callees that retail reads
+    without prior initialization, and attach deterministic `mock_out_writes` so retail
+    and Rust observe identical bytes independent of stack frame layout."""
+    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+
+    stk_lo = gs.rt.STACK_BASE
+    stk_hi = stk_lo + 65536
+    # Deterministic float-safe (1.0f32 pair) & non-zero integer pattern
+    _FLOAT_SAFE_64 = 0x3F8000003F800000
+
+    for idx, case in enumerate(selected):
+        for _pass in range(2):
+            written: set[int] = set()
+            uninit_reads: list[tuple[int, int, int]] = []
+
+            def _on_write(_uc, _acc, addr, size, _val, _ud):
+                if stk_lo <= addr < stk_hi:
+                    for b in range(addr, min(addr + size, stk_hi)):
+                        written.add(b)
+
+            def _on_read(_uc, _acc, addr, size, _val, _ud):
+                if stk_lo <= addr < stk_hi and size > 0:
+                    if any(b not in written for b in range(addr, min(addr + size, stk_hi))):
+                        uninit_reads.append((len(ref.trace_log), addr, size))
+
+            h_w = ref.vm.hook_add(UC_HOOK_MEM_WRITE, _on_write, begin=stk_lo, end=stk_hi - 1)
+            h_r = ref.vm.hook_add(UC_HOOK_MEM_READ, _on_read, begin=stk_lo, end=stk_hi - 1)
+            try:
+                ref.play(case, poison=31, observe=False)
+                calls_snap = list(ref.recorded_calls)
+            except (UcError, ValueError):
+                break
+            finally:
+                try:
+                    ref.vm.hook_del(h_w)
+                except Exception:
+                    pass
+                try:
+                    ref.vm.hook_del(h_r)
+                except Exception:
+                    pass
+
+            if not uninit_reads or not calls_snap:
+                break
+
+            # Collect stack-pointer arguments passed to mocked callees
+            stack_args: list[tuple[int, int, int, int]] = []  # (call_t, sidx, arg_idx, ptr)
+            for call_t, sidx, gp_vals in calls_snap:
+                for ai, bp in enumerate(gp_vals):
+                    if stk_lo <= bp < stk_hi:
+                        stack_args.append((call_t, sidx, ai, bp))
+            if not stack_args:
+                break
+
+            # Match each uninitialized stack read to the nearest preceding mock stack-arg base
+            new_entries: dict[str, list[tuple[int, int, int]]] = {}  # sidx_str -> [(ai, off, width)]
+            existing_mow = case.get("mock_out_writes") or {}
+            for r_step, ea, r_sz in uninit_reads:
+                best = None
+                for call_t, sidx, ai, bp in stack_args:
+                    if call_t <= r_step and bp <= ea < bp + 0x200:
+                        off = ea - bp
+                        if best is None or (off, -call_t) < (best[0], -best[1]):
+                            best = (off, call_t, sidx, ai)
+                if best is None:
+                    continue
+                off0, _ct, sidx, ai = best
+                sk = str(sidx)
+                cur_list = existing_mow.get(sk) or []
+                # Split wide SIMD reads (16/32B) into valid 8-byte mock_out_writes chunks
+                rem = r_sz
+                cur_off = off0
+                while rem > 0:
+                    w = 8 if rem >= 8 else (4 if rem >= 4 else (2 if rem >= 2 else 1))
+                    already = any(
+                        e[0] == ai and e[1] <= cur_off and (e[1] + e[2]) >= (cur_off + w)
+                        for e in cur_list
+                    )
+                    if not already:
+                        bucket = new_entries.setdefault(sk, [])
+                        if (ai, cur_off, w) not in bucket:
+                            bucket.append((ai, cur_off, w))
+                    cur_off += w
+                    rem -= w
+
+            if not new_entries:
+                break
+
+            # Try float-safe deterministic values first, falling back to 0 if needed
+            applied = False
+            for fill_mode in ("float_safe", "zero"):
+                trial = ufuzz._clone_case(case)
+                mow = trial.setdefault("mock_out_writes", {})
+                for sk, specs in new_entries.items():
+                    lst = mow.setdefault(sk, [])
+                    for ai, off, w in specs:
+                        mask = (1 << (8 * w)) - 1
+                        val = (_FLOAT_SAFE_64 & mask) if fill_mode == "float_safe" else 0
+                        lst.append([ai, off, w, val])
+                try:
+                    o1, _ = ref.play(trial, poison=31, observe=False)
+                    tr1 = list(ref.trace_log)
+                    o2, _ = ref.play(trial, poison=799, observe=False, invert_stack=True)
+                    if o1 == o2 and ref.trace_log == tr1:
+                        selected[idx] = trial
+                        case = trial
+                        applied = True
+                        break
+                except (UcError, ValueError):
+                    continue
+            if not applied:
+                break
 
 
 def _enrich_with_abi_oracle(name: str, fix: dict) -> dict:
