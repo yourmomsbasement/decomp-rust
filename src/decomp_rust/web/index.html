@@ -38,7 +38,21 @@
   <article class="panel activity-panel"><header class="panel-head"><h2>Recently matched</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Last verified</th></tr></thead><tbody id="matchesBody"></tbody></table></article>
   <article class="panel activity-panel"><header class="panel-head"><h2>Current solver assignments</h2><span class="muted small">Click a solver row to inspect live activity</span></header><table><thead><tr><th>Solver</th><th>Function or task</th><th>Assignment</th></tr></thead><tbody id="solversBody"></tbody></table><div id="solverInspector" class="solver-inspector" hidden><div class="inspector-head"><strong id="inspTitle">Solver activity</strong><span id="inspMeta" class="muted small"></span><button id="inspRefresh" class="ghost small-btn">Refresh</button><button id="inspClose" class="ghost small-btn">Close</button></div><pre id="inspLog"></pre></div></article>
   <article class="panel"><header class="panel-head"><h2>Latest offline replay</h2></header><p class="pad" id="latest"></p></article></section>
-  <section id="functions" hidden><section class="panel activity-panel"><header class="panel-head"><h2>Replay fixtures</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Attempts</th><th>Latest attempt</th><th>Fixture status</th><th>Evidence</th></tr></thead><tbody id="functionsBody"></tbody></table></section></section>
+  <section id="functions" hidden>
+  <article class="panel pad" id="fixtureGenCard">
+    <div class="diff-head">
+      <div class="diff-title-wrap"><h2>Standalone Fixture Generator</h2><span id="fixGenPill" class="work-pill">Idle</span></div>
+      <div class="panel-actions">
+        <label class="small muted">Count <input id="fixGenCount" type="number" min="1" max="50000" value="50"></label>
+        <label class="small muted"><input id="fixGenReprobe" type="checkbox"> Re-probe blocked first</label>
+        <button id="fixGenNBtn" type="button" class="primary">Generate N fixtures</button>
+        <button id="fixGenAllBtn" type="button" class="secondary">Generate all</button>
+        <button id="fixGenStopBtn" type="button" class="secondary" disabled>Stop</button>
+      </div>
+    </div>
+    <p id="fixGenStatus" class="muted small">Generate replay fixtures locally at $0 LLM tokens without starting the solver team.</p>
+  </article>
+  <section class="panel activity-panel"><header class="panel-head"><h2>Replay fixtures</h2></header><table><thead><tr><th>Function</th><th>Instructions</th><th>Attempts</th><th>Latest attempt</th><th>Fixture status</th><th>Evidence</th></tr></thead><tbody id="functionsBody"></tbody></table></section></section>
   <section id="renames" hidden>
   <article class="panel"><header class="panel-head"><h2>Polish &amp; semantic renaming</h2><div class="panel-actions"><input id="polishFilter" placeholder="Filter func_, name, or module"><button id="polishRefreshBtn" class="ghost small-btn">Refresh</button></div></header><div class="pipeline-grid" id="polishStatsGrid"></div></article>
   <article class="panel pad" id="polishDiffPanel" hidden>

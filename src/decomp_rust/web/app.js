@@ -10,7 +10,7 @@ function route() {
   }
   el('notice').textContent = '';
   if(tab==="library" && !el("codeName").value) loadCode(inventory[focusIndex]||"func_0000B310");
-  if(tab==="functions" && state) renderFunctionsTable();
+  if(tab==="functions" && state){ renderFunctionsTable(); renderFixtureGen(state.fixture_gen); }
   if(tab==="renames") loadPolish();
   if(tab==="winvulkan") loadWinVulkan();
   if(tab==="agents"){ loadDuetStatus(); loadArchitectStatus(); }
@@ -295,7 +295,7 @@ function draw(s) {
     }));
   }
   renderPipeline(s.pipeline);
-  if(location.hash==='#functions') renderFunctionsTable();
+  if(location.hash==='#functions'){ renderFunctionsTable(); renderFixtureGen(state.fixture_gen); }
   const jobs=document.createElement('ul');
   for(const j of s.assignments){const row=document.createElement('li');row.textContent=label(j.solver)+' · '+j.state+' · '+j.task+(j.result?' — '+j.result:'');jobs.append(row);}
   el('jobs').replaceChildren(s.assignments.length?jobs:'No assignments yet.');
@@ -1280,6 +1280,45 @@ if(el('wvRefreshBtn'))el('wvRefreshBtn').onclick=()=>loadWinVulkan();
 if(el('wvCopyPathBtn'))el('wvCopyPathBtn').onclick=()=>copyField('wvPathSuffix','Copied Win/Vulkan MCP path.');
 if(el('wvCopyDockerBtn'))el('wvCopyDockerBtn').onclick=()=>copyField('wvDockerOrigin','Copied Docker bridge origin.');
 if(el('wvCopyPromptBtn'))el('wvCopyPromptBtn').onclick=()=>copyField('wvPromptBox','Copied Win/Vulkan Architect prompt.');
+
+function renderFixtureGen(g){
+  if(!g||!el('fixGenStatus'))return;
+  const active=Boolean(g.active);
+  if(el('fixGenPill'))el('fixGenPill').textContent=active?`Running (${g.state||'working'})`:(g.state==='done'?'Done':(g.state==='stopped'?'Stopped':'Idle'));
+  if(el('fixGenNBtn'))el('fixGenNBtn').disabled=active;
+  if(el('fixGenAllBtn'))el('fixGenAllBtn').disabled=active;
+  if(el('fixGenStopBtn'))el('fixGenStopBtn').disabled=!active;
+  const goal=g.limit&&g.limit>0?` / ${g.limit.toLocaleString()}`:' (all)';
+  if(active||g.checked>0||g.registered>0){
+    const errTxt=g.error?` · error: ${g.error}`:'';
+    el('fixGenStatus').textContent=`Generated ${(g.registered||0).toLocaleString()}${goal} · checked ${(g.checked||0).toLocaleString()} · declined ${(g.declined||0).toLocaleString()} · in flight ${g.in_flight||0} · ${g.elapsed_s||0}s${errTxt}`;
+  } else {
+    el('fixGenStatus').textContent='Generate replay fixtures locally at $0 LLM tokens without starting the solver team.';
+  }
+}
+async function startFixtureGen(count){
+  const reprobe=Boolean(el('fixGenReprobe')?.checked);
+  try{
+    const r=await fetch('/fixtures/generate/start',{method:'POST',body:JSON.stringify({count,reprobe_blocked:reprobe})});
+    const d=await r.json();
+    if(!r.ok)throw new Error(d.error||'Could not start fixture generator');
+    renderFixtureGen(d);
+    el('notice').textContent=count?`Started standalone fixture generation (${count} fixtures).`:'Started standalone fixture generation (all remaining).';
+  }catch(e){error(e);}
+}
+if(el('fixGenNBtn'))el('fixGenNBtn').onclick=()=>{
+  const n=Math.max(1,parseInt(el('fixGenCount')?.value||'50',10)||50);
+  startFixtureGen(n);
+};
+if(el('fixGenAllBtn'))el('fixGenAllBtn').onclick=()=>startFixtureGen(0);
+if(el('fixGenStopBtn'))el('fixGenStopBtn').onclick=async()=>{
+  try{
+    const r=await fetch('/fixtures/generate/stop',{method:'POST',body:'{}'});
+    const d=await r.json();
+    renderFixtureGen(d);
+    el('notice').textContent='Stopping standalone fixture generator…';
+  }catch(e){error(e);}
+};
 let archData=null, archFormInitialized=false;
 function populateArchProviderSelect(selId, autoLabel, allowNone){
   const sel=el(selId);

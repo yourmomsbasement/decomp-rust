@@ -81,6 +81,9 @@ class Dashboard:
         self._pipeline_cache = (0.0, None)
         self.draining = False
         self._drain_server = None
+        self.standalone_gen = None
+        self.standalone_gen_stop = threading.Event()
+        self.standalone_gen_started_at = 0.0
         self.mcp_token = secrets.token_hex(32)
         self.server_port = 0
         self._mcp_sessions = {}
@@ -544,6 +547,68 @@ class Dashboard:
         self.team_message = f"Cleared {cleared:,} blocked preflight{extra} entries — re-probing with upgraded CEGAR engine."
         return {"ok": True, "cleared": cleared, "c_cleared": c_cleared, "message": self.team_message}
 
+    def fixture_gen_status(self) -> dict:
+        g = getattr(self, "standalone_gen", None)
+        if g is None:
+            return {
+                "ok": True,
+                "active": False,
+                "state": "idle",
+                "limit": None,
+                "registered": 0,
+                "checked": 0,
+                "declined": 0,
+                "in_flight": 0,
+                "error": "",
+                "elapsed_s": 0.0,
+            }
+        st = dict(g.stats)
+        alive = bool(g.is_alive())
+        return {
+            "ok": True,
+            "active": alive,
+            "state": st.get("state", "idle"),
+            "limit": st.get("limit"),
+            "registered": int(st.get("registered", 0)),
+            "checked": int(st.get("checked", 0)),
+            "declined": int(st.get("declined", 0)),
+            "in_flight": int(st.get("in_flight", 0)),
+            "error": st.get("error", ""),
+            "elapsed_s": round(time.monotonic() - self.standalone_gen_started_at, 1) if self.standalone_gen_started_at else 0.0,
+        }
+
+    def start_fixture_gen(self, *, count: int | None = None, reprobe_blocked: bool = False) -> dict:
+        with self.lock:
+            if self.team_active:
+                raise ValueError("Stop the solver team first — team mode already runs fixture generation.")
+            if self.standalone_gen is not None and self.standalone_gen.is_alive():
+                return {"ok": True, "already_running": True, **self.fixture_gen_status()}
+            if not hasattr(self, "project"):
+                self.project = Project(self.root)
+            proj = self.project
+        if reprobe_blocked:
+            self.recheck_blocked()
+        lim = 0 if (count is None or int(count) <= 0) else int(count)
+        from .fixture_queue import FixtureQueue
+
+        self.standalone_gen_stop = threading.Event()
+        self.standalone_gen_started_at = time.monotonic()
+        gen = FixtureQueue(proj, self.board, self.standalone_gen_stop, 4, standalone_limit=lim)
+        with self.lock:
+            self.standalone_gen = gen
+            self._status_cache = None
+            label = f"{lim:,} fixture(s)" if lim > 0 else "all remaining fixtures"
+            self.team_message = f"Standalone fixture generator started ({label}; solvers off)."
+        gen.start()
+        return self.fixture_gen_status()
+
+    def stop_fixture_gen(self) -> dict:
+        self.standalone_gen_stop.set()
+        with self.lock:
+            self._status_cache = None
+            self.team_message = "Stopping standalone fixture generator…"
+        return self.fixture_gen_status()
+
     def start_drain_restart(self) -> dict:
         with self.lock:
             if self.draining:
@@ -848,7 +913,7 @@ class Dashboard:
             ui_fixtures[k] = v
         supported=model_efforts()
         from . import synthesis, polish_linker
-        return dict(blockers=synthesis.blockers(self.board) if ready else [],synthesis=synth_report,polish_link=polish_linker.load_state(self.root),pipeline=self.pipeline_summary(),tools=tool_reloader.status_summary(),draining=self.draining,architect=self.architect_summary(),presets=presets.public(self.root),providers=providers.PROVIDERS,provider_efforts=providers.EFFORT,fixture_queue=supply_stats,coverage=dict(c=len(c_names),rust=len(rust_names),either=len(c_names|rust_names)),team_active=team_active,team_stopping=team_stopping,team_message=team_message,map_states=states,fixtures=ui_fixtures,fixtures_total=len(fixtures),roster=self.roster(),efforts=self.efforts(),solver_modes=self.solver_modes(),session_limit=self.board.session_limit(),auto_route=self.auto_route(),options=list(supported),model_efforts=supported,effort_levels=EFFORTS,workers=workers,
+        return dict(blockers=synthesis.blockers(self.board) if ready else [],synthesis=synth_report,polish_link=polish_linker.load_state(self.root),pipeline=self.pipeline_summary(),tools=tool_reloader.status_summary(),draining=self.draining,architect=self.architect_summary(),presets=presets.public(self.root),providers=providers.PROVIDERS,provider_efforts=providers.EFFORT,fixture_queue=supply_stats,fixture_gen=self.fixture_gen_status(),coverage=dict(c=len(c_names),rust=len(rust_names),either=len(c_names|rust_names)),team_active=team_active,team_stopping=team_stopping,team_message=team_message,map_states=states,fixtures=ui_fixtures,fixtures_total=len(fixtures),roster=self.roster(),efforts=self.efforts(),solver_modes=self.solver_modes(),session_limit=self.board.session_limit(),auto_route=self.auto_route(),options=list(supported),model_efforts=supported,effort_levels=EFFORTS,workers=workers,
                     assignments=jobs,ready=(self.root/"project.json").exists(),
                     tickets=[],report=json.loads(reports[-1].read_text()) if reports else None)
 
@@ -1902,6 +1967,8 @@ def serve(root,port,desktop=False):
                 wv["win_vulkan_prompt"] = st_d.get("win_vulkan_prompt", "")
                 wv["docker_bridge_origin"] = st_d.get("docker_bridge_origin", "")
                 self.json(wv)
+            elif self.path=="/fixtures/generate/status":
+                self.json(app.fixture_gen_status())
             elif self.path=="/triage-blockers":
                 from . import blocker_triage
                 rep = blocker_triage.load_triage_report(app.root)
@@ -1979,6 +2046,18 @@ def serve(root,port,desktop=False):
                 if self.path=="/preflight/recheck":
                     res = app.recheck_blocked()
                     self.json(res)
+                    return
+                if self.path=="/fixtures/generate/start":
+                    data = self.body() or {}
+                    cnt = data.get("count")
+                    reprobe = bool(data.get("reprobe_blocked", False))
+                    try:
+                        self.json(app.start_fixture_gen(count=cnt, reprobe_blocked=reprobe))
+                    except ValueError as exc:
+                        self.json({"ok": False, "error": str(exc)}, 409)
+                    return
+                if self.path=="/fixtures/generate/stop":
+                    self.json(app.stop_fixture_gen())
                     return
                 if self.path=="/holds/resynthesize":
                     payload = json.loads(data) if data.strip() else {}

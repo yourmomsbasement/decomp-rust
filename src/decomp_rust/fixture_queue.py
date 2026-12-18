@@ -12,11 +12,12 @@ LOG=logging.getLogger(__name__)
 
 
 class FixtureQueue(threading.Thread):
-    def __init__(self,project,board,stop,slots):
+    def __init__(self,project,board,stop,slots,*,standalone_limit=None):
         super().__init__(name="fixture-preflight",daemon=True)
         self.project,self.board,self.stop=project,board,stop
-        self.target=max(24,min(64,slots*8))
-        self.stats=dict(ready=0,target=self.target,checked=0,registered=0,declined=0,
+        self.standalone_limit=standalone_limit
+        self.target=999_999 if standalone_limit is not None else max(24,min(64,slots*8))
+        self.stats=dict(ready=0,target=self.target,limit=standalone_limit,checked=0,registered=0,declined=0,
                         transient=0,in_flight=0,state="starting",error="")
         self.retry={}
         self.families={}
@@ -73,6 +74,12 @@ class FixtureQueue(threading.Thread):
         self.ready.difference_update(blocked)
         self.stats["ready"]=len(self.ready)
         capacity=self.target-self.stats["ready"]
+        if self.standalone_limit is not None and self.standalone_limit > 0:
+            rem_goal = self.standalone_limit - self.stats["registered"]
+            if rem_goal <= 0:
+                self.stats.update(state="done", in_flight=0)
+                return 0
+            capacity = min(capacity, rem_goal)
         if capacity > 0 and not self.stop.is_set():
             from . import synthesis
             sv = synthesis.version()
@@ -319,8 +326,16 @@ class FixtureQueue(threading.Thread):
                         self.stats.update(state="retrying",error=str(exc)[-240:],in_flight=0)
                         self.next_plan=0
                         delay=5
+                    if self.standalone_limit is not None:
+                        if self.standalone_limit > 0 and self.stats["registered"] >= self.standalone_limit:
+                            self.stats.update(state="done", in_flight=0)
+                            break
+                        if self.stats.get("state") in ("done", "waiting"):
+                            self.stats.update(state="done", in_flight=0)
+                            break
                     self.stop.wait(delay)
-                self.stats.update(state="stopped",in_flight=0)
+                if self.stats.get("state") != "done":
+                    self.stats.update(state="stopped",in_flight=0)
         finally:
             if self.c_donor_pool is not None:
                 self.c_donor_pool.close()
