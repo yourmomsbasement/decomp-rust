@@ -1885,7 +1885,23 @@ def serve(root,port,desktop=False):
             elif self.path=="/tools/status":
                 self.json(tool_reloader.status_summary(force=True))
             elif self.path=="/duet/status":
-                self.json(app.duet.stats())
+                st_d = app.duet.stats()
+                lm = getattr(app, "local_ops_mcp", None)
+                st_d["local_ops_mcp"] = {
+                    "running": bool(lm and lm.server is not None),
+                    "port": int(lm.port) if (lm and lm.port) else 43721,
+                    "url": f"http://127.0.0.1:{int(lm.port) if (lm and lm.port) else 43721}/mcp",
+                    "tools": len(lm.tool_schemas()) if lm else 0,
+                }
+                self.json(st_d)
+            elif self.path=="/win-vulkan/status":
+                wv = app.duet._wv_status()
+                st_d = app.duet.stats()
+                wv["duet_running"] = st_d.get("running", False)
+                wv["win_vulkan_path_suffix"] = st_d.get("win_vulkan_path_suffix", "")
+                wv["win_vulkan_prompt"] = st_d.get("win_vulkan_prompt", "")
+                wv["docker_bridge_origin"] = st_d.get("docker_bridge_origin", "")
+                self.json(wv)
             elif self.path=="/triage-blockers":
                 from . import blocker_triage
                 rep = blocker_triage.load_triage_report(app.root)
@@ -2020,6 +2036,17 @@ def serve(root,port,desktop=False):
                 if self.path=="/duet/rotate":
                     app.duet.rotate_token()
                     self.json(app.duet.stats())
+                    return
+                if self.path=="/win-vulkan/reset-subsystem":
+                    data = self.body()
+                    sub = str((data or {}).get("subsystem", "")).strip()
+                    if sub:
+                        with closing(app.board.connect()) as db, db:
+                            db.execute(
+                                "UPDATE win_subsystem_queue SET status='pending' WHERE subsystem=? AND status='in_progress'",
+                                (sub,),
+                            )
+                    self.json(app.duet._wv_status())
                     return
                 if self.path=="/audit/concurrency":
                     payload = json.loads(data) if data.strip() else {}

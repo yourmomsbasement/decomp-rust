@@ -1,7 +1,7 @@
 const el = id => document.getElementById(id);
 let initialized = false, startingTeam = false, startError = "", state;
 function route() {
-  const pages=['overview','map','functions','renames','replay','agents','work','library'];
+  const pages=['overview','map','functions','renames','winvulkan','replay','agents','work','library'];
   const tab=pages.includes(location.hash.slice(1))?location.hash.slice(1):'overview';
   for (const id of pages) el(id).hidden = id !== tab && !(id==='map' && tab==='overview');
   for (const a of document.querySelectorAll('.ptabs a,.nav-item')) {
@@ -12,6 +12,7 @@ function route() {
   if(tab==="library" && !el("codeName").value) loadCode(inventory[focusIndex]||"func_0000B310");
   if(tab==="functions" && state) renderFunctionsTable();
   if(tab==="renames") loadPolish();
+  if(tab==="winvulkan") loadWinVulkan();
   if(tab==="agents"){ loadDuetStatus(); loadArchitectStatus(); }
   if(tab==="work") loadWork();
   requestAnimationFrame(paint);
@@ -1109,18 +1110,27 @@ let duetData=null;
 function renderDuetStatus(d){
   duetData=d;
   if(!el('duetStatusBadge'))return;
+  const hosts=(d.bound_hosts&&d.bound_hosts.length)?d.bound_hosts.join(', '):d.host;
   el('duetStatusBadge').textContent=d.running
-    ? `Running on ${d.host}:${d.port} · ${d.verified_total} verified · ${d.claimed_active} claimed · ${d.total_calls} calls`
+    ? `Running on ${hosts}:${d.port} · ${d.verified_total} verified · ${d.claimed_active} claimed · ${d.total_calls} calls`
     : `Stopped (port ${d.port}) · ${d.verified_total} verified`;
   const btn=el('duetToggleBtn');
   if(btn){
     btn.textContent=d.running?'Stop Duet MCP':'Start Duet MCP';
     btn.className=d.running?'secondary':'primary';
   }
-  if(el('duetTunnelCmd'))el('duetTunnelCmd').value=d.tunnel_cmd||'';
+  if(el('duetTunnelCmd'))el('duetTunnelCmd').value=d.docker_bridge_origin||d.tunnel_cmd||'';
   if(el('duetPathSuffix'))el('duetPathSuffix').value=d.path_suffix||'';
+  if(el('duetArchPathSuffix'))el('duetArchPathSuffix').value=d.architect_path_suffix||'';
+  if(el('duetWvPathSuffix'))el('duetWvPathSuffix').value=d.win_vulkan_path_suffix||'';
+  if(el('localOpsMcpUrl')){
+    const lm=d.local_ops_mcp||{};
+    el('localOpsMcpUrl').value=lm.running?`${lm.url} (${lm.tools||15} tools · loopback only)`:'Offline (re-launch dashboard to start 127.0.0.1:43721)';
+  }
   if(el('duetPromptBox'))el('duetPromptBox').value=d.duet_prompt||'';
-  if(el('duetMeta'))el('duetMeta').textContent=d.last_call_tool?`Last MCP call: ${d.last_call_tool} (${formatShortTime(d.last_call_at)})`:'No Duet MCP calls yet.';
+  if(el('duetArchPromptBox'))el('duetArchPromptBox').value=d.architect_prompt||'';
+  if(el('duetWvPromptBox'))el('duetWvPromptBox').value=d.win_vulkan_prompt||'';
+  if(el('duetMeta'))el('duetMeta').textContent=d.last_call_tool?`Last MCP call: ${d.last_call_tool} (${formatShortTime(d.last_call_at)})`:'No MCP calls yet.';
 }
 async function loadDuetStatus(){
   try{
@@ -1155,9 +1165,107 @@ if(el('duetRotateBtn'))el('duetRotateBtn').onclick=async()=>{
     el('notice').textContent='Claude Duet MCP token rotated.';
   }catch(e){error(e);}
 };
-if(el('duetCopyTunnelBtn'))el('duetCopyTunnelBtn').onclick=()=>copyField('duetTunnelCmd','Copied tunnel command.');
-if(el('duetCopyPathBtn'))el('duetCopyPathBtn').onclick=()=>copyField('duetPathSuffix','Copied secret connector path.');
+if(el('duetCopyTunnelBtn'))el('duetCopyTunnelBtn').onclick=()=>copyField('duetTunnelCmd','Copied tunnel / Docker bridge origin.');
+if(el('duetCopyPathBtn'))el('duetCopyPathBtn').onclick=()=>copyField('duetPathSuffix','Copied Duet MCP path.');
+if(el('duetCopyArchPathBtn'))el('duetCopyArchPathBtn').onclick=()=>copyField('duetArchPathSuffix','Copied CEGAR Architect MCP path.');
+if(el('duetCopyWvPathBtn'))el('duetCopyWvPathBtn').onclick=()=>copyField('duetWvPathSuffix','Copied Win/Vulkan MCP path.');
+if(el('localOpsCopyBtn'))el('localOpsCopyBtn').onclick=()=>copyField('localOpsMcpUrl','Copied Local Ops MCP URL.');
 if(el('duetCopyPromptBtn'))el('duetCopyPromptBtn').onclick=()=>copyField('duetPromptBox','Copied Claude Duet task prompt.');
+if(el('duetCopyArchPromptBtn'))el('duetCopyArchPromptBtn').onclick=()=>copyField('duetArchPromptBox','Copied CEGAR Architect prompt.');
+if(el('duetCopyWvPromptBtn'))el('duetCopyWvPromptBtn').onclick=()=>copyField('duetWvPromptBox','Copied Win/Vulkan Architect prompt.');
+
+function renderWinVulkan(d){
+  const subs=d.subsystems||[];
+  const doneCount=subs.filter(s=>s.status==='complete').length;
+  const readyCount=subs.filter(s=>s.ready_to_work).length;
+  const totalBoundary=subs.reduce((a,s)=>a+(s.boundary_count||0),0);
+  const doneBoundary=subs.filter(s=>s.status==='complete').reduce((a,s)=>a+(s.boundary_count||0),0);
+  const totalInternal=subs.reduce((a,s)=>a+(s.internal_count||0),0);
+  const man=d.manifest||{};
+  const sc=man.shader_catalog||{};
+  if(el('wvSummaryMeta')){
+    el('wvSummaryMeta').textContent=`${doneCount} / ${subs.length} tiers complete · ${readyCount} ready to work`;
+  }
+  const grid=el('wvStatsGrid');
+  if(grid){
+    const cards=[
+      ['Tiers complete', `${doneCount} / ${subs.length}`, readyCount?`${readyCount} tier(s) unblocked`:'All complete'],
+      ['Boundary exports', `${doneBoundary.toLocaleString()} / ${totalBoundary.toLocaleString()}`, `${totalInternal.toLocaleString()} internal PS4 helpers`],
+      ['PS4 PRX / PLT', `${(man.ps4_plt_stubs_decoded||0).toLocaleString()} stubs`, `${man.ps4_prx_libraries||0} PRX libs · ${man.ps4_prx_resolved_names||0} NIDs`],
+      ['Wired SPIR-V shaders', (sc.spv_compiled_files||0).toLocaleString(), sc.stages?`VS ${sc.stages.vs||0} · PS ${sc.stages.ps||0} · CS ${sc.stages.cs||0}`:'Not cataloged'],
+    ];
+    grid.replaceChildren(...cards.map(([title,val,sub])=>{
+      const c=document.createElement('div');
+      c.className='pipeline-card';
+      const h=document.createElement('strong'); h.textContent=title;
+      const v=document.createElement('div'); v.className='pipeline-val'; v.textContent=val;
+      const s=document.createElement('span'); s.className='muted small'; s.textContent=sub;
+      c.append(h,v,s);
+      return c;
+    }));
+  }
+  const tbody=el('wvTiersBody');
+  if(tbody){
+    tbody.replaceChildren();
+    if(!subs.length){
+      const tr=document.createElement('tr');
+      const td=document.createElement('td'); td.colSpan=8; td.className='muted'; td.textContent='No Windows/Vulkan subsystems queued yet. Click "Win/Vulkan port" in the header to export.';
+      tr.append(td); tbody.append(tr);
+    } else {
+      for(const s of subs){
+        const tr=document.createElement('tr');
+        const statusLabel = s.status==='complete' ? 'Complete'
+          : s.status==='in_progress' ? 'In progress'
+          : s.ready_to_work ? 'Ready' : 'Waiting';
+        const cells=[
+          `Tier ${s.tier}`,
+          s.subsystem,
+          (s.deps&&s.deps.length)?s.deps.join(', '):'—',
+          `${s.boundary_count||0} / ${s.internal_count||0}`,
+          s.prx_summary||s.goal||'—',
+          (s.files&&s.files.length)?`${s.files.length} (.rs)`:'0',
+          statusLabel,
+        ];
+        for(const txt of cells){
+          const td=document.createElement('td');
+          td.textContent=txt;
+          tr.append(td);
+        }
+        const actTd=document.createElement('td');
+        if(s.status==='in_progress'){
+          const b=document.createElement('button');
+          b.type='button'; b.className='ghost small-btn'; b.textContent='Reset to pending';
+          b.onclick=async()=>{
+            try{
+              const r=await fetch('/win-vulkan/reset-subsystem',{method:'POST',body:JSON.stringify({subsystem:s.subsystem})});
+              if(r.ok){ el('notice').textContent=`Reset ${s.subsystem} to pending.`; loadWinVulkan(); }
+            }catch(e){error(e);}
+          };
+          actTd.append(b);
+        } else {
+          actTd.textContent=s.status==='complete'?'✓':(s.ready_to_work?'Unblocked':'Blocked on deps');
+        }
+        tr.append(actTd);
+        tbody.append(tr);
+      }
+    }
+  }
+  if(el('wvMcpBadge'))el('wvMcpBadge').textContent=d.duet_running?'Endpoint active on port 43720':'Start Duet MCP on Agents tab to enable';
+  if(el('wvPathSuffix'))el('wvPathSuffix').value=d.win_vulkan_path_suffix||'';
+  if(el('wvDockerOrigin'))el('wvDockerOrigin').value=d.docker_bridge_origin||'http://172.17.0.1:43720';
+  if(el('wvPromptBox'))el('wvPromptBox').value=d.win_vulkan_prompt||'';
+}
+async function loadWinVulkan(){
+  try{
+    const r=await fetch('/win-vulkan/status');
+    if(!r.ok)return;
+    renderWinVulkan(await r.json());
+  }catch(_){}
+}
+if(el('wvRefreshBtn'))el('wvRefreshBtn').onclick=()=>loadWinVulkan();
+if(el('wvCopyPathBtn'))el('wvCopyPathBtn').onclick=()=>copyField('wvPathSuffix','Copied Win/Vulkan MCP path.');
+if(el('wvCopyDockerBtn'))el('wvCopyDockerBtn').onclick=()=>copyField('wvDockerOrigin','Copied Docker bridge origin.');
+if(el('wvCopyPromptBtn'))el('wvCopyPromptBtn').onclick=()=>copyField('wvPromptBox','Copied Win/Vulkan Architect prompt.');
 let archData=null, archFormInitialized=false;
 function populateArchProviderSelect(selId, autoLabel, allowNone){
   const sel=el(selId);

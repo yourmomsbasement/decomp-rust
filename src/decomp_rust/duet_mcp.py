@@ -217,6 +217,14 @@ class DuetMcpService:
             "win_vulkan_token": self.win_vulkan_token,
             "win_vulkan_local_url": f"http://127.0.0.1:{port}/mcp/WinVulkan/{self.win_vulkan_token}",
             "win_vulkan_path_suffix": f"/mcp/WinVulkan/{self.win_vulkan_token}",
+            "win_vulkan_prompt": (
+                "You are the Phase 4A Native Windows x86-64 + Vulkan Subsystem Architect for inFAMOUS Second Son, connected via /mcp/WinVulkan/<token>. "
+                "Work bottom-up through the 8 tiers (timers_qpc -> memory_alloc -> threading_jobs -> input_pad -> save_and_os -> file_io -> audio_video -> vulkan_renderer): "
+                "(1) call win_vulkan_status() to pick the next ready_to_work tier; "
+                "(2) call win_vulkan_overview(subsystem), win_vulkan_read_platform(), and win_vulkan_read(subsystem, target) to inspect boundary extern \"sysv64\" contracts and PS4 references; "
+                "(3) replace PS4 PRX/OS internals with clean native Windows x86-64 + Vulkan Rust 2021 plus #[cfg(test)] unit tests; "
+                "(4) iterate with win_vulkan_write_and_test(subsystem, files, mark_complete=false) until rustc + rustc --test pass, then finalize with mark_complete=true."
+            ),
             "docker_bridge_origin": f"http://172.17.0.1:{port}" if "172.17.0.1" in self.bound_hosts else "",
             "architect_prompt": (
                 "You are connected as the sole CEGAR Harness Architect via /mcp/CEGARArchitect/<token> (no separate researcher needed). "
@@ -1275,6 +1283,8 @@ class DuetMcpService:
                 r["status"] in ("pending", "in_progress")
                 and all(status_by_sub.get(d, "complete") == "complete" for d in deps)
             )
+            sdir = self.root / "windows-vulkan-crate" / "src" / "subsystems" / r["subsystem"]
+            r["files"] = sorted(p.name for p in sdir.glob("*.rs")) if sdir.is_dir() else []
         manifest_summary = {}
         mp = self.root / "windows-vulkan-crate" / "windows_vulkan_manifest.json"
         if mp.is_file():

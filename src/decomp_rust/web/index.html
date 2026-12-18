@@ -26,7 +26,7 @@
   <header class="phead"><div class="ph-row"><div class="ph-title"><div class="ph-chips"><span class="chip">PlayStation 4</span><span class="chip">Rust replay</span></div>
   <div class="ph-name"><h1>inFAMOUS Second Son</h1></div></div></div>
   <div class="team-start"><button class="primary" id="startTeam">Start team</button><button id="stopTeam" class="secondary" disabled>Stop team</button><button id="architectToggleBtn" class="secondary" title="Start or stop the standalone CEGAR Architect loop independently of the solver team">Start Architect</button><button id="polishLinkBtn" class="secondary" title="Export crate, polish ABIs, compile Rust, and build PS4 hybrid eboot.elf (auto-starts at 100%)">Polish &amp; link PS4</button><button id="winVulkanBtn" class="secondary" title="Build separate Windows x86-64 + Vulkan source workspace and queue memory/Vulkan/CPU rewrites (auto-runs after 100%)">Win/Vulkan port</button><button id="updateToolsBtn" class="secondary" title="Hot-swap modified Rust accelerators, Python tools, and UI assets without interrupting active solvers">Update tools</button><button id="drainRestartBtn" class="secondary" hidden title="Wait for active solvers to finish their current turn, then restart cleanly on the same port">Drain &amp; restart</button><output id="teamProgress" aria-live="polite"></output></div>
-  <nav class="ptabs" aria-label="This project"><a href="#overview">Overview</a><a href="#map">Function map</a><a href="#functions">Fixtures</a><a href="#renames">Polish &amp; rename</a><a href="#library">Code &amp; notes</a><a href="#replay">Replay</a><a href="#agents">Agents</a><a href="#work">Agents · Work</a></nav></header>
+  <nav class="ptabs" aria-label="This project"><a href="#overview">Overview</a><a href="#map">Function map</a><a href="#functions">Fixtures</a><a href="#renames">Polish &amp; rename</a><a href="#winvulkan">Win / Vulkan</a><a href="#library">Code &amp; notes</a><a href="#replay">Replay</a><a href="#agents">Agents</a><a href="#work">Agents · Work</a></nav></header>
   <div class="progress-summary"><strong id="completion">Loading function inventory…</strong><progress id="progressMeter" value="0" max="1" aria-label="Functions covered by C or Rust"></progress></div>
   <section id="map" class="panel map-panel"><header class="panel-head"><h2>Function map</h2><div id="legend" aria-label="Filter by function status"></div></header>
   <p class="map-hint muted small">One cell per function, in address order. Select a cell to inspect it.</p>
@@ -77,6 +77,19 @@
   <article class="panel activity-panel"><header class="panel-head"><h2>Recently renamed &amp; polished functions</h2><span id="polishListMeta" class="muted small">Click any function or View diff link to compare previous vs renamed source</span></header><table><thead><tr><th>Function</th><th>Readable name</th><th>Module</th><th>Score</th><th>Summary</th><th>Updated</th><th>Source</th></tr></thead><tbody id="polishFnsBody"></tbody></table></article>
   <details class="panel pad" id="polishGlobalsDetails"><summary id="polishGlobalsSummary">Recently renamed globals</summary><div class="activity-panel"><table><thead><tr><th>Global</th><th>Readable name</th><th>Updated</th></tr></thead><tbody id="polishGlobalsBody"></tbody></table></div></details>
   </section>
+  <section id="winvulkan" hidden>
+  <article class="panel"><header class="panel-head"><h2>Phase 4A · Native Windows x86-64 + Vulkan Port</h2><div class="panel-actions"><span id="wvSummaryMeta" class="muted small">Loading…</span><button id="wvRefreshBtn" type="button" class="ghost small-btn">Refresh</button></div></header><div class="pipeline-grid" id="wvStatsGrid"></div></article>
+  <article class="panel activity-panel"><header class="panel-head"><h2>8-Tier Native Subsystem Progress</h2><span class="muted small">Bottom-up dependency order · Tiers unlock automatically as prerequisites complete</span></header><table><thead><tr><th>Tier</th><th>Subsystem</th><th>Depends on</th><th>Boundary / Internal</th><th>PS4 PRX / Scope</th><th>Files</th><th>Status</th><th>Action</th></tr></thead><tbody id="wvTiersBody"></tbody></table></article>
+  <article class="panel pad" id="wvMcpCard">
+    <div class="diff-head"><h2>Cloud Win/Vulkan Architect MCP Endpoint</h2><span id="wvMcpBadge" class="muted small"></span></div>
+    <p class="muted small">Connect a cloud agent directly to <code>.decomp-rust/windows-vulkan-crate/src/subsystems/</code> with automatic <code>extern "sysv64"</code> boundary checks, <code>rustc</code> compile gating, and live <code>rustc --test</code> execution.</p>
+    <div class="duet-grid">
+      <label>Win/Vulkan MCP secret path (append to your tunnel HTTPS URL)<div class="duet-copy-row"><input id="wvPathSuffix" readonly><button id="wvCopyPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+      <label>Docker bridge origin (for Cloudflare Tunnel service)<div class="duet-copy-row"><input id="wvDockerOrigin" readonly><button id="wvCopyDockerBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+    </div>
+    <details class="duet-prompt-wrap"><summary>Ready-to-paste Win/Vulkan Architect prompt</summary><textarea id="wvPromptBox" rows="6" readonly></textarea><div class="panel-actions"><button id="wvCopyPromptBtn" type="button" class="ghost small-btn">Copy Win/Vulkan prompt</button></div></details>
+  </article>
+  </section>
 <section id="library" hidden>
 <form id="codeSearch"><label>Function <input id="codeName" required placeholder="func_0000B310"></label><button>Look up</button></form>
 <article class="panel pad"><h2 id="codeTitle">Function record</h2><label>Compile history <select id="codeRuns"></select></label><pre id="codeResult"></pre>
@@ -106,13 +119,18 @@
 <table><thead><tr><th>Function</th><th>Agent</th><th>Model</th><th>Effort</th><th>Input</th><th>Cached input</th><th>Output</th><th>Est. cost</th></tr></thead><tbody id="workBody"></tbody></table></details></section>
 <section id="agents" hidden>
 <article class="panel pad" id="duetCard">
-<div class="diff-head"><h2>Claude Duet Remote MCP Connector</h2><div class="panel-actions"><span id="duetStatusBadge" class="muted small">Loading…</span><button id="duetToggleBtn" type="button" class="primary">Start Duet MCP</button><button id="duetRotateBtn" type="button" class="secondary">Rotate token</button></div></div>
-<p class="muted small">Runs an isolated, sandboxed Streamable HTTP MCP server on loopback (<code>127.0.0.1:43720</code>) with zero shell/file access so Claude Duet can use your weekly Duet credits to claim, rename, translate, and replay-verify functions live.</p>
+<div class="diff-head"><h2>Remote &amp; Local MCP Connectors</h2><div class="panel-actions"><span id="duetStatusBadge" class="muted small">Loading…</span><button id="duetToggleBtn" type="button" class="primary">Start Duet MCP</button><button id="duetRotateBtn" type="button" class="secondary">Rotate Duet token</button></div></div>
+<p class="muted small">Sandboxed Streamable HTTP MCP server on <code>127.0.0.1:43720</code> + Docker bridge <code>172.17.0.1:43720</code> with three role-isolated 256-bit endpoints, plus a strictly local-only Ops MCP on <code>127.0.0.1:43721</code> (rejects all proxy/tunnel headers with HTTP 403).</p>
 <div class="duet-grid">
-<label>1. Start HTTPS tunnel (run in a terminal)<div class="duet-copy-row"><input id="duetTunnelCmd" readonly><button id="duetCopyTunnelBtn" type="button" class="ghost small-btn">Copy</button></div></label>
-<label>2. Append this secret path to your tunnel HTTPS URL in Claude → Settings → Connectors → Add custom connector<div class="duet-copy-row"><input id="duetPathSuffix" readonly><button id="duetCopyPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>1. Tunnel / Docker Bridge Origin (Cloudflare Tunnel HTTP Service)<div class="duet-copy-row"><input id="duetTunnelCmd" readonly><button id="duetCopyTunnelBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>2. Duet Solver / Audit MCP Path (<code>/mcp/&lt;token&gt;</code>)<div class="duet-copy-row"><input id="duetPathSuffix" readonly><button id="duetCopyPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>3. Sole CEGAR Architect MCP Path (<code>/mcp/CEGARArchitect/&lt;token&gt;</code>)<div class="duet-copy-row"><input id="duetArchPathSuffix" readonly><button id="duetCopyArchPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>4. Windows / Vulkan Port MCP Path (<code>/mcp/WinVulkan/&lt;token&gt;</code>)<div class="duet-copy-row"><input id="duetWvPathSuffix" readonly><button id="duetCopyWvPathBtn" type="button" class="ghost small-btn">Copy</button></div></label>
+<label>5. Local-Only Ops &amp; Diagnostics MCP (loopback only, never tunneled)<div class="duet-copy-row"><input id="localOpsMcpUrl" readonly><button id="localOpsCopyBtn" type="button" class="ghost small-btn">Copy</button></div></label>
 </div>
-<details class="duet-prompt-wrap"><summary>3. Ready-to-paste Claude Duet background task prompt</summary><textarea id="duetPromptBox" rows="7" readonly></textarea><div class="panel-actions"><button id="duetCopyPromptBtn" type="button" class="ghost small-btn">Copy Duet prompt</button><span id="duetMeta" class="muted small"></span></div></details>
+<details class="duet-prompt-wrap"><summary>Ready-to-paste Claude Duet solver/audit prompt</summary><textarea id="duetPromptBox" rows="7" readonly></textarea><div class="panel-actions"><button id="duetCopyPromptBtn" type="button" class="ghost small-btn">Copy Duet prompt</button><span id="duetMeta" class="muted small"></span></div></details>
+<details class="duet-prompt-wrap"><summary>Ready-to-paste Sole CEGAR Architect prompt</summary><textarea id="duetArchPromptBox" rows="5" readonly></textarea><div class="panel-actions"><button id="duetCopyArchPromptBtn" type="button" class="ghost small-btn">Copy Architect prompt</button></div></details>
+<details class="duet-prompt-wrap"><summary>Ready-to-paste Windows / Vulkan Port prompt</summary><textarea id="duetWvPromptBox" rows="5" readonly></textarea><div class="panel-actions"><button id="duetCopyWvPromptBtn" type="button" class="ghost small-btn">Copy Win/Vulkan prompt</button></div></details>
 </article>
 <article class="panel pad"><h2>Model presets</h2>
 <p class="muted small">Save a model once, then choose it under Provider for any agent. Keys are stored unencrypted in a private file in your user configuration directory.</p>
