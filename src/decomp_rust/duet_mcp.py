@@ -46,6 +46,10 @@ def _architect_token_path(root: Path) -> Path:
     return Path(root) / "cegar_architect_mcp_token.txt"
 
 
+def _win_vulkan_token_path(root: Path) -> Path:
+    return Path(root) / "win_vulkan_mcp_token.txt"
+
+
 def load_or_create_token(root: Path, *, rotate: bool = False) -> str:
     p = _token_path(root)
     if not rotate and p.is_file():
@@ -63,6 +67,21 @@ def load_or_create_token(root: Path, *, rotate: bool = False) -> str:
 
 def load_or_create_architect_token(root: Path, *, rotate: bool = False) -> str:
     p = _architect_token_path(root)
+    if not rotate and p.is_file():
+        tok = p.read_text().strip()
+        if len(tok) >= 32:
+            return tok
+    tok = secrets.token_urlsafe(32)
+    p.write_text(tok + "\n")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+def load_or_create_win_vulkan_token(root: Path, *, rotate: bool = False) -> str:
+    p = _win_vulkan_token_path(root)
     if not rotate and p.is_file():
         tok = p.read_text().strip()
         if len(tok) >= 32:
@@ -127,8 +146,10 @@ class DuetMcpService:
         self._on_verified = on_verified
         self.lock = threading.RLock()
         self._architect_lock = threading.Lock()
+        self._win_vulkan_lock = threading.Lock()
         self.token = load_or_create_token(self.root)
         self.architect_token = load_or_create_architect_token(self.root)
+        self.win_vulkan_token = load_or_create_win_vulkan_token(self.root)
         self.server: ThreadingHTTPServer | None = None
         self.extra_servers: list[ThreadingHTTPServer] = []
         self.bound_hosts: list[str] = []
@@ -193,6 +214,9 @@ class DuetMcpService:
             "architect_token": self.architect_token,
             "architect_local_url": f"http://127.0.0.1:{port}/mcp/CEGARArchitect/{self.architect_token}",
             "architect_path_suffix": f"/mcp/CEGARArchitect/{self.architect_token}",
+            "win_vulkan_token": self.win_vulkan_token,
+            "win_vulkan_local_url": f"http://127.0.0.1:{port}/mcp/WinVulkan/{self.win_vulkan_token}",
+            "win_vulkan_path_suffix": f"/mcp/WinVulkan/{self.win_vulkan_token}",
             "docker_bridge_origin": f"http://172.17.0.1:{port}" if "172.17.0.1" in self.bound_hosts else "",
             "architect_prompt": (
                 "You are connected as the sole CEGAR Harness Architect via /mcp/CEGARArchitect/<token> (no separate researcher needed). "
@@ -1119,6 +1143,232 @@ class DuetMcpService:
             return self._arch_history(limit=int(args.get("limit", 20)))
         raise ValueError(f"Unknown CEGAR Architect tool: {name}")
 
+    # ---- Phase 4A Windows x86-64 + Vulkan Subsystem MCP (/mcp/WinVulkan/<token>) ----
+
+    def win_vulkan_tool_schemas(self) -> list[dict]:
+        return [
+            {
+                "name": "win_vulkan_status",
+                "description": (
+                    "Show all 8 bottom-up Phase 4A native Windows x86-64 + Vulkan subsystems "
+                    "(tiers 1-8, deps, boundary/internal counts, completion status, ready_to_work flag) "
+                    "and windows_vulkan_manifest.json summary (PRX libraries + shader catalog)."
+                ),
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "win_vulkan_overview",
+                "description": (
+                    "Inspect a specific Windows/Vulkan subsystem's architecture, goal, test guidance, "
+                    "files, PS4 PRX imports, boundary exports (extern \"sysv64\" ABI contracts), "
+                    "internal functions, and shader catalog (for vulkan_renderer)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subsystem": {
+                            "type": "string",
+                            "description": "Subsystem name (e.g. threading_jobs, input_pad, save_and_os, file_io, audio_video, vulkan_renderer).",
+                        },
+                    },
+                    "required": ["subsystem"],
+                },
+            },
+            {
+                "name": "win_vulkan_read",
+                "description": (
+                    "Read a `.rs` or `.json` file inside `.decomp-rust/windows-vulkan-crate/src/subsystems/<subsystem>/` "
+                    "OR inspect a specific PS4 reference function body (`func_XXXXXXXX`) belonging to that subsystem."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subsystem": {"type": "string", "description": "Subsystem name."},
+                        "target": {
+                            "type": "string",
+                            "description": "Plain filename (e.g. mod.rs, boundary.rs, impl_win.rs) or func_XXXXXXXX.",
+                        },
+                        "offset": {"type": "integer", "description": "Character pagination offset (default: 0)."},
+                    },
+                    "required": ["subsystem", "target"],
+                },
+            },
+            {
+                "name": "win_vulkan_read_platform",
+                "description": (
+                    "List or read shared Windows/Vulkan platform files in `.decomp-rust/windows-vulkan-crate/src/platform/` "
+                    "(leave file empty to list available `.rs` files)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": {"type": "string", "description": "Optional `.rs` filename inside src/platform/."},
+                        "offset": {"type": "integer", "description": "Character pagination offset (default: 0)."},
+                    },
+                },
+            },
+            {
+                "name": "win_vulkan_write_and_test",
+                "description": (
+                    "Write one or more `.rs` files inside `src/subsystems/<subsystem>/`, enforce all required "
+                    "extern \"sysv64\" boundary ABI exports, compile with `rustc --edition=2021`, and run live "
+                    "`rustc --test` behavioral tests. Commits atomically ONLY when all checks pass (never modifies PS4 verified runs). "
+                    "Set mark_complete=true only when all boundary exports and tests are complete and passing."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subsystem": {"type": "string", "description": "Target subsystem name."},
+                        "files": {
+                            "type": "object",
+                            "additionalProperties": {"type": "string"},
+                            "description": "Map of plain `.rs` filename -> full Rust source text.",
+                        },
+                        "mark_complete": {
+                            "type": "boolean",
+                            "description": "Mark this subsystem complete in win_subsystem_queue if all checks pass (default: false).",
+                        },
+                    },
+                    "required": ["subsystem", "files"],
+                },
+            },
+            {
+                "name": "win_vulkan_lookup",
+                "description": "Read-only lookup of any PS4 function (func_XXXXXXXX) disassembly, donor C, or verified Rust source.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "symbol": {"type": "string", "description": "Canonical symbol func_XXXXXXXX."},
+                    },
+                    "required": ["symbol"],
+                },
+            },
+        ]
+
+    def _wv_status(self) -> dict:
+        from . import windows_vulkan_port as wvp
+
+        rows: list[dict] = []
+        status_by_sub: dict[str, str] = {}
+        with closing(self.board.connect()) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='win_subsystem_queue'").fetchone():
+                for sname, tier, bcnt, icnt, prx_s, goal, st in db.execute(
+                    "SELECT subsystem, tier, boundary_count, internal_count, prx_summary, goal, status "
+                    "FROM win_subsystem_queue ORDER BY tier ASC, subsystem ASC"
+                ).fetchall():
+                    status_by_sub[sname] = st
+                    rows.append(
+                        {
+                            "subsystem": sname,
+                            "tier": tier,
+                            "boundary_count": bcnt,
+                            "internal_count": icnt,
+                            "prx_summary": prx_s,
+                            "goal": goal,
+                            "status": st,
+                        }
+                    )
+        for r in rows:
+            deps = list((wvp.SUBSYSTEM_BY_NAME.get(r["subsystem"]) or {}).get("deps", []))
+            r["deps"] = deps
+            r["ready_to_work"] = (
+                r["status"] in ("pending", "in_progress")
+                and all(status_by_sub.get(d, "complete") == "complete" for d in deps)
+            )
+        manifest_summary = {}
+        mp = self.root / "windows-vulkan-crate" / "windows_vulkan_manifest.json"
+        if mp.is_file():
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                manifest_summary = {
+                    k: m.get(k)
+                    for k in ("verified_functions", "ps4_plt_stubs_decoded", "ps4_prx_libraries", "ps4_prx_resolved_names")
+                }
+                if isinstance(m.get("shader_catalog"), dict):
+                    sc = m["shader_catalog"]
+                    manifest_summary["shader_catalog"] = {
+                        k: sc.get(k)
+                        for k in ("total_base_hashes", "total_verified_variants", "spv_compiled_files", "stages")
+                    }
+            except (OSError, ValueError):
+                pass
+        return {"ok": True, "subsystems": rows, "manifest": manifest_summary}
+
+    def _wv_read_platform(self, *, file: str = "", offset: int = 0) -> dict:
+        pdir = (self.root / "windows-vulkan-crate" / "src" / "platform").resolve()
+        if not pdir.is_dir():
+            raise ValueError(f"Platform directory missing: {pdir}")
+        fname = (file or "").strip()
+        if not fname:
+            return {
+                "ok": True,
+                "files": sorted(p.name for p in pdir.glob("*.rs")),
+            }
+        if "/" in fname or "\\" in fname or ".." in fname or not fname.endswith(".rs"):
+            raise ValueError("Read only plain `.rs` filenames inside src/platform/")
+        fpath = (pdir / fname).resolve()
+        if fpath.parent != pdir or not fpath.is_file():
+            raise ValueError(f"Platform file not found: {fname}")
+        off = max(0, int(offset or 0))
+        txt = fpath.read_text(encoding="utf-8")
+        return {
+            "ok": True,
+            "file": fname,
+            "length": len(txt),
+            "offset": off,
+            "content": txt[off : off + 8000],
+        }
+
+    def call_win_vulkan_tool(self, name: str, args: dict | None = None) -> dict:
+        from . import windows_vulkan_port as wvp
+
+        args = args or {}
+        with self.lock:
+            self.total_calls += 1
+            self.last_call_at = time.time()
+            self.last_call_tool = name
+        if name == "win_vulkan_status":
+            return self._wv_status()
+        if name == "win_vulkan_overview":
+            return {"ok": True, **wvp.subsys_overview(self.root, str(args.get("subsystem", "")).strip())}
+        if name == "win_vulkan_read":
+            return {
+                "ok": True,
+                **wvp.subsys_read(
+                    self.root,
+                    str(args.get("subsystem", "")).strip(),
+                    str(args.get("target", "mod.rs")).strip(),
+                    int(args.get("offset", 0)),
+                ),
+            }
+        if name == "win_vulkan_read_platform":
+            return self._wv_read_platform(
+                file=str(args.get("file", "")),
+                offset=int(args.get("offset", 0)),
+            )
+        if name == "win_vulkan_write_and_test":
+            sub = str(args.get("subsystem", "")).strip()
+            files = args.get("files")
+            mark_complete = bool(args.get("mark_complete", False))
+            with self._win_vulkan_lock:
+                res = wvp.subsys_write_and_test(self.root, sub, files, mark_complete=mark_complete)
+                if res.get("ok") and mark_complete:
+                    try:
+                        with closing(self.board.connect()) as db, db:
+                            db.execute(
+                                "UPDATE win_subsystem_queue SET status='complete' WHERE subsystem=?",
+                                (sub,),
+                            )
+                    except sqlite3.Error:
+                        pass
+            return res
+        if name == "win_vulkan_lookup":
+            sym = str(args.get("symbol", "")).strip()
+            if not _FUNC_RE.fullmatch(sym):
+                raise ValueError(f"Expected func_XXXXXXXX, got {sym!r}")
+            return library.lookup(self._get_project(), sym)
+        raise ValueError(f"Unknown WinVulkan tool: {name}")
+
     # ---- Streamable HTTP JSON-RPC 2.0 Dispatch -----------------------------
 
     def handle_jsonrpc(
@@ -1155,6 +1405,17 @@ class DuetMcpService:
                         "(dry-run), and deploy safely through all 4 gates via cegar_arch_submit_rules."
                     ),
                 }
+            elif role == "win_vulkan":
+                res = {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "decomp-rust-win-vulkan", "version": "1.0.0"},
+                    "instructions": (
+                        "Phase 4A Native Windows x86-64 + Vulkan Subsystem Architect MCP for inFAMOUS Second Son. "
+                        "Call win_vulkan_status to see ready tiers, win_vulkan_overview/win_vulkan_read/win_vulkan_read_platform "
+                        "to inspect contracts & platform shims, and win_vulkan_write_and_test to compile and test clean native Rust modules."
+                    ),
+                }
             else:
                 res = {
                     "protocolVersion": proto,
@@ -1169,17 +1430,23 @@ class DuetMcpService:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": rid, "result": {}}, session_id
         if method == "tools/list":
-            tools = self.architect_tool_schemas() if role == "cegar_architect" else self.tool_schemas()
+            if role == "cegar_architect":
+                tools = self.architect_tool_schemas()
+            elif role == "win_vulkan":
+                tools = self.win_vulkan_tool_schemas()
+            else:
+                tools = self.tool_schemas()
             return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}, session_id
         if method == "tools/call":
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             try:
-                data = (
-                    self.call_architect_tool(tname, targs)
-                    if role == "cegar_architect"
-                    else self.call_tool(tname, targs)
-                )
+                if role == "cegar_architect":
+                    data = self.call_architect_tool(tname, targs)
+                elif role == "win_vulkan":
+                    data = self.call_win_vulkan_tool(tname, targs)
+                else:
+                    data = self.call_tool(tname, targs)
                 res = {
                     "content": [{"type": "text", "text": json.dumps(data, separators=(",", ":"))}],
                     "isError": False,
@@ -1215,7 +1482,19 @@ class DuetMcpService:
             if hdr_tok and hmac.compare_digest(hdr_tok, self.architect_token):
                 return "cegar_architect"
             return None
-        # 2. Standard Duet solver endpoint: /mcp/<token> or Bearer on /mcp
+        # 2. Dedicated Windows/Vulkan Port endpoint: /mcp/WinVulkan/<token> or Bearer on /mcp/WinVulkan
+        wv_prefix = "/mcp/winvulkan/"
+        if lower.startswith(wv_prefix):
+            path_tok = clean[len(wv_prefix):]
+            if path_tok and "/" not in path_tok and hmac.compare_digest(path_tok, self.win_vulkan_token):
+                return "win_vulkan"
+            return None
+        if lower == "/mcp/winvulkan" and auth_header.startswith("Bearer "):
+            hdr_tok = auth_header[7:].strip()
+            if hdr_tok and hmac.compare_digest(hdr_tok, self.win_vulkan_token):
+                return "win_vulkan"
+            return None
+        # 3. Standard Duet solver endpoint: /mcp/<token> or Bearer on /mcp
         if clean.startswith("/mcp/"):
             path_tok = clean[len("/mcp/"):]
             if path_tok and "/" not in path_tok and hmac.compare_digest(path_tok, self.token):
@@ -1284,7 +1563,10 @@ class DuetMcpService:
                         # Per MCP Streamable HTTP spec, return 405 when server has no unsolicited SSE stream
                         self._send_empty(405)
                         return
-                    svc_name = "decomp-rust-cegar-architect-mcp" if role == "cegar_architect" else "decomp-rust-duet-mcp"
+                    svc_name = {
+                        "cegar_architect": "decomp-rust-cegar-architect-mcp",
+                        "win_vulkan": "decomp-rust-win-vulkan-mcp",
+                    }.get(role, "decomp-rust-duet-mcp")
                     self._send_json(200, {"ok": True, "service": svc_name, "role": role, "protocol": "2025-03-26"})
 
                 def do_DELETE(self):

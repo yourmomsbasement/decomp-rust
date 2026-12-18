@@ -125,6 +125,66 @@ class TestCegarArchitectMcp(unittest.TestCase):
         self.assertFalse(data3["ok"])
         self.assertIn("Forbidden import: os", data3["error"])
 
+    def test_win_vulkan_endpoint_and_isolation(self) -> None:
+        wv_path = f"/mcp/WinVulkan/{self.svc.win_vulkan_token}"
+        # Duet and Architect tokens must NOT work on WinVulkan endpoint
+        for bad_tok in (self.svc.token, self.svc.architect_token):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._post(
+                    f"/mcp/WinVulkan/{bad_tok}",
+                    {"jsonrpc": "2.0", "id": 20, "method": "tools/list", "params": {}},
+                )
+            self.assertEqual(ctx.exception.code, 401)
+
+        # WinVulkan token must NOT work on Duet or CEGARArchitect endpoints
+        for bad_path in (f"/mcp/{self.svc.win_vulkan_token}", f"/mcp/CEGARArchitect/{self.svc.win_vulkan_token}"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                self._post(bad_path, {"jsonrpc": "2.0", "id": 21, "method": "tools/list", "params": {}})
+            self.assertEqual(ctx.exception.code, 401)
+
+        st, init_rep = self._post(wv_path, {"jsonrpc": "2.0", "id": 22, "method": "initialize", "params": {}})
+        self.assertEqual(st, 200)
+        self.assertEqual(init_rep["result"]["serverInfo"]["name"], "decomp-rust-win-vulkan")
+
+        st, list_rep = self._post(wv_path, {"jsonrpc": "2.0", "id": 23, "method": "tools/list", "params": {}})
+        self.assertEqual(st, 200)
+        names = {t["name"] for t in list_rep["result"]["tools"]}
+        self.assertEqual(
+            names,
+            {
+                "win_vulkan_status",
+                "win_vulkan_overview",
+                "win_vulkan_read",
+                "win_vulkan_read_platform",
+                "win_vulkan_write_and_test",
+                "win_vulkan_lookup",
+            },
+        )
+
+        _, r_st = self._post(
+            wv_path,
+            {"jsonrpc": "2.0", "id": 24, "method": "tools/call", "params": {"name": "win_vulkan_status", "arguments": {}}},
+        )
+        d_st = json.loads(r_st["result"]["content"][0]["text"])
+        self.assertTrue(d_st["ok"])
+        self.assertGreaterEqual(len(d_st["subsystems"]), 1)
+
+        _, r_ov = self._post(
+            wv_path,
+            {"jsonrpc": "2.0", "id": 25, "method": "tools/call", "params": {"name": "win_vulkan_overview", "arguments": {"subsystem": "threading_jobs"}}},
+        )
+        d_ov = json.loads(r_ov["result"]["content"][0]["text"])
+        self.assertTrue(d_ov["ok"])
+        self.assertEqual(d_ov["subsystem"], "threading_jobs")
+
+        _, r_pl = self._post(
+            wv_path,
+            {"jsonrpc": "2.0", "id": 26, "method": "tools/call", "params": {"name": "win_vulkan_read_platform", "arguments": {}}},
+        )
+        d_pl = json.loads(r_pl["result"]["content"][0]["text"])
+        self.assertTrue(d_pl["ok"])
+        self.assertIn("mod.rs", d_pl["files"])
+
 
 if __name__ == "__main__":
     unittest.main()
