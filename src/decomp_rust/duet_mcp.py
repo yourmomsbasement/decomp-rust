@@ -1269,6 +1269,13 @@ class DuetMcpService:
                     result["deployed"] = bool(upd.get("ok"))
                 except Exception as exc:
                     result["hot_swap"] = {"ok": False, "error": str(exc)[:160]}
+                if result.get("unlocked_samples"):
+                    try:
+                        result["promoted"] = cegar_architect.promote_unlocked_functions(
+                            self._get_project(), self.board, result["unlocked_samples"]
+                        )
+                    except Exception as exc:
+                        result["promoted"] = {"ok": False, "error": str(exc)[:160]}
                 if self._on_verified is not None:
                     try:
                         self._on_verified()
@@ -1395,16 +1402,21 @@ class DuetMcpService:
         with self._architect_lock:
             _g2_ok, g2_info = cegar_architect._run_gate2_cluster_benchmark(self.root, cands, min_unlocks=1)
         unlocked = list(g2_info.get("unlocked") or [])
+        promoted = {"ok": True, "promoted": [], "already_verified": [], "failed": []}
         if unlocked:
-            with closing(self.board.connect()) as db, db:
-                for fn in unlocked:
-                    db.execute("DELETE FROM preflight WHERE name=?", (fn,))
+            promoted = cegar_architect.promote_unlocked_functions(self._get_project(), self.board, unlocked)
+            if self._on_verified is not None:
+                try:
+                    self._on_verified()
+                except Exception:
+                    pass
         return {
             "ok": True,
             "cluster": cluster,
             "probed": len(cands),
             "unlocked_count": len(unlocked),
             "unlocked": unlocked,
+            "promoted": promoted.get("promoted") or [],
             "failed": (g2_info.get("failed") or [])[:10],
         }
 

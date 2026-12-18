@@ -692,6 +692,95 @@ print("__GATE2__:" + json.dumps({
     return False, {"error": "Missing Gate 2 JSON output"}
 
 
+def promote_unlocked_functions(project, board, unlocked_items: list) -> dict:
+    """Register fixtures for newly unlocked functions, clear holds/preflight/deferred/cooldowns,
+    and promote them straight to `open` so solvers and Duet MCP can claim them immediately."""
+    from . import gen17_runner, library, replay_runtime
+
+    fns: list[str] = []
+    for item in (unlocked_items or []):
+        fn = item.get("function") if isinstance(item, dict) else str(item or "")
+        fn = fn.strip()
+        if fn and fn not in fns:
+            fns.append(fn)
+    if not fns:
+        return {"ok": True, "promoted": [], "already_verified": [], "failed": []}
+
+    status = project.status()
+    fixtures_dir = project.root / "fixtures"
+    fixtures_dir.mkdir(parents=True, exist_ok=True)
+    promoted: list[str] = []
+    already_verified: list[str] = []
+    failed: list[dict] = []
+
+    for fn in fns:
+        if (status.get(fn) or {}).get("status") == "verified":
+            already_verified.append(fn)
+            continue
+        fx_path = fixtures_dir / f"{fn}.json"
+        try:
+            built = cegar_harness.synthesize(project.data, fn)
+            runner = gen17_runner if built.get("generation") == 17 else replay_runtime
+            if len(built.get("cases") or []) < 8:
+                raise ValueError("synthesized <8 cases")
+            project.reject_control(built, runner, project.root)
+            new_text = json.dumps(built, indent=2, sort_keys=True)
+            tmp_name = None
+            try:
+                with tempfile.NamedTemporaryFile(dir=fixtures_dir, prefix=f".{fn}.", suffix=".tmp", mode="w", delete=False) as tf:
+                    tf.write(new_text)
+                    tmp_name = tf.name
+                os.replace(tmp_name, fx_path)
+            except OSError:
+                if tmp_name:
+                    try:
+                        os.unlink(tmp_name)
+                    except OSError:
+                        pass
+                raise
+            promoted.append(fn)
+        except Exception as exc:
+            failed.append({"function": fn, "error": (str(exc).strip().splitlines() or ["?"])[-1][:140]})
+
+    if promoted:
+        # Clear preflight errors, deferred entries, and release cooldowns in assignments.sqlite
+        try:
+            with closing(board.connect()) as db, db:
+                for fn in promoted:
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='preflight'").fetchone():
+                        db.execute("DELETE FROM preflight WHERE name=?", (fn,))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='deferred'").fetchone():
+                        db.execute("DELETE FROM deferred WHERE function=?", (fn,))
+                    if db.execute("SELECT 1 FROM sqlite_master WHERE name='duet_claims'").fetchone():
+                        db.execute("DELETE FROM duet_claims WHERE function=? AND status='released'", (fn,))
+        except sqlite3.Error:
+            pass
+
+        # Clear any pause/retry holds in project.sqlite so solvers & Duet MCP see them as open immediately
+        if (project.root / "project.sqlite").is_file():
+            try:
+                with closing(library.connect(project.root)) as store, store:
+                    for fn in promoted:
+                        store.execute("DELETE FROM holds WHERE name=?", (fn,))
+            except sqlite3.Error:
+                pass
+
+        # Remove from c_queue_declined.json if present
+        c_dec = project.root / "c_queue_declined.json"
+        if c_dec.is_file():
+            try:
+                arr = json.loads(c_dec.read_text())
+                if isinstance(arr, list):
+                    pset = set(promoted)
+                    new_arr = [x for x in arr if x not in pset]
+                    if len(new_arr) != len(arr):
+                        c_dec.write_text(json.dumps(new_arr))
+            except (OSError, ValueError):
+                pass
+
+    return {"ok": True, "promoted": promoted, "already_verified": already_verified, "failed": failed}
+
+
 def _run_gate3_golden_suite(project_root: Path) -> tuple[bool, dict]:
     """Gate 3 + Gate 4: Run full `tests/test_synth_golden.py` (zero revision drift + buggy Rust caught + speed guard)."""
     env = os.environ.copy()
@@ -1026,6 +1115,11 @@ def run_self_improve_round(
             result["deployed"] = bool(upd.get("ok"))
         except Exception as exc:
             result["hot_swap"] = {"ok": False, "error": str(exc)[:160]}
+        if result.get("unlocked_samples"):
+            try:
+                result["promoted"] = promote_unlocked_functions(project, board, result["unlocked_samples"])
+            except Exception as exc:
+                result["promoted"] = {"ok": False, "error": str(exc)[:160]}
         if on_deploy is not None:
             try:
                 result["recheck"] = on_deploy()
