@@ -889,16 +889,23 @@ class Dashboard:
             job["functions"] = list(dict.fromkeys(symbol for symbol in re.findall(r"\b\w+\b",job["task"])
                                                    if symbol in self.function_names or symbol in fixtures))
         from .c_matches import names as matched_names
+        is_ss = getattr(getattr(self, "project", None), "is_second_son", True)
+        plt_names = (
+            {n for n in self.function_names if n.startswith("func_") and len(n) == 13 and int(n[5:], 16) >= 0x984350}
+            if is_ss
+            else set()
+        )
         cm_path=self.root/"c-matches.sqlite"
         cm_mtime=cm_path.stat().st_mtime_ns if cm_path.is_file() else None
         if self._c_names_cache is not None and self._c_names_cache[0]==cm_mtime:
             c_names=self._c_names_cache[1]
         else:
-            c_names=matched_names(self.root) & self.function_names
+            c_names=(matched_names(self.root) & self.function_names) - plt_names
             self._c_names_cache=(cm_mtime,c_names)
         rust_names = {n for n,f in fixtures.items() if f["status"]=="verified"} & self.function_names
-        states = {name:"c_matched" for name in c_names}
-        states.update({k:v for k,v in self.map_states(fixtures,jobs).items() if k not in c_names or v!="aside"})
+        states = {name: "plt_import" for name in plt_names}
+        states.update({name: "c_matched" for name in c_names})
+        states.update({k:v for k,v in self.map_states(fixtures,jobs).items() if (k not in c_names or v!="aside") and (k not in plt_names or v=="complete")})
         # Trim `fixtures` sent to the UI to ALL open/non-verified fixtures + the 500 most recently
         # verified fixtures (coverage counts & map_states above already reflect all 23k+ functions!).
         # Cuts /state JSON from ~6.0 MB -> ~150 KB gzipped and slashes dashboard & browser CPU.
@@ -913,7 +920,7 @@ class Dashboard:
             ui_fixtures[k] = v
         supported=model_efforts()
         from . import synthesis, polish_linker
-        return dict(blockers=synthesis.blockers(self.board) if ready else [],synthesis=synth_report,polish_link=polish_linker.load_state(self.root),pipeline=self.pipeline_summary(),tools=tool_reloader.status_summary(),draining=self.draining,architect=self.architect_summary(),presets=presets.public(self.root),providers=providers.PROVIDERS,provider_efforts=providers.EFFORT,fixture_queue=supply_stats,fixture_gen=self.fixture_gen_status(),coverage=dict(c=len(c_names),rust=len(rust_names),either=len(c_names|rust_names)),team_active=team_active,team_stopping=team_stopping,team_message=team_message,map_states=states,fixtures=ui_fixtures,fixtures_total=len(fixtures),roster=self.roster(),efforts=self.efforts(),solver_modes=self.solver_modes(),session_limit=self.board.session_limit(),auto_route=self.auto_route(),options=list(supported),model_efforts=supported,effort_levels=EFFORTS,workers=workers,
+        return dict(blockers=synthesis.blockers(self.board) if ready else [],synthesis=synth_report,polish_link=polish_linker.load_state(self.root),pipeline=self.pipeline_summary(),tools=tool_reloader.status_summary(),draining=self.draining,architect=self.architect_summary(),presets=presets.public(self.root),providers=providers.PROVIDERS,provider_efforts=providers.EFFORT,fixture_queue=supply_stats,fixture_gen=self.fixture_gen_status(),coverage=dict(c=len(c_names),rust=len(rust_names),either=len(c_names|rust_names),plt_imports=len(plt_names),game_total=len(self.function_names - plt_names)),team_active=team_active,team_stopping=team_stopping,team_message=team_message,map_states=states,fixtures=ui_fixtures,fixtures_total=len(fixtures),roster=self.roster(),efforts=self.efforts(),solver_modes=self.solver_modes(),session_limit=self.board.session_limit(),auto_route=self.auto_route(),options=list(supported),model_efforts=supported,effort_levels=EFFORTS,workers=workers,
                     assignments=jobs,ready=(self.root/"project.json").exists(),
                     tickets=[],report=json.loads(reports[-1].read_text()) if reports else None)
 

@@ -48,9 +48,11 @@ class FixtureQueue(threading.Thread):
         self.ready={n for n,r in status.items() if r["status"]=="open" and n not in protected}
         self.stats["ready"]=len(self.ready)
         self.families=library.eligible(self.project.root)
+        is_ss = getattr(self.project, "is_second_son", False)
         candidates=[(n,size) for n,size,kind in db.execute(
             "SELECT name,size,kind FROM inventory_check WHERE kind IN ('body','caller','leaf')")
-            if n.startswith("func_") and n not in protected and n not in status]
+            if n.startswith("func_") and n not in protected and n not in status
+            and not (is_ss and len(n) == 13 and int(n[5:], 16) >= 0x984350)]
         prior=dict(db.execute("SELECT function,sequence FROM dispatch_order"))
         active={n for n,_ in candidates}
         blocked=self.project.tooler.pending_functions()

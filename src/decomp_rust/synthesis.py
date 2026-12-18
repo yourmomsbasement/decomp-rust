@@ -473,6 +473,7 @@ def sweep(project,db,stop=None,progress=None,max_register=None):
     stamp=version()+generation
     protected=preflight_queue.protected_names(project,db)|reserved(project)|set(project.status())
     cache={n for n, in db.execute("SELECT name FROM synthesis WHERE stamp=? AND revision IS NULL",(stamp,))}
+    is_ss = getattr(project, "is_second_son", False)
     rows=[(n,z) for n,z in db.execute("""SELECT p.name,i.size FROM preflight p
         JOIN inventory_check i USING(name)
         LEFT JOIN synthesis s USING(name)
@@ -492,7 +493,7 @@ def sweep(project,db,stop=None,progress=None,max_register=None):
             (s.name IS NOT NULL),
             i.size,
             p.name""",(generation,))
-        if n not in protected]
+        if n not in protected and not (is_ss and n.startswith("func_") and len(n) == 13 and int(n[5:], 16) >= 0x984350)]
     todo=[pair for pair in rows if pair[0] not in cache]
     report=dict(scanned=0,registered=[],declined=0,cached=len(rows)-len(todo))
     if not todo:

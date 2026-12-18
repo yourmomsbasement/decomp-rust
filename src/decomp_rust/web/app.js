@@ -366,24 +366,27 @@ el('file').onchange=e=>upload(e.target.files[0]);
 el('drop').ondragover=e=>{e.preventDefault();el('drop').classList.add('over');};
 el('drop').ondragleave=()=>el('drop').classList.remove('over');
 el('drop').ondrop=e=>{e.preventDefault();el('drop').classList.remove('over');upload(e.dataTransfer.files[0]);};
-const palette={blocked:"#ee866e",c_matched:'#74bafa',open:'#414957',complete:'#67d29c',working:'#ffc469',aside:'#ae94dd'};
-const captions={blocked:"Blocked (CEGAR)",c_matched:'C matched',open:'Open',complete:'Rust verified',working:'Working',aside:'Set aside'};
+const palette={blocked:"#ee866e",c_matched:'#74bafa',open:'#414957',complete:'#67d29c',working:'#ffc469',aside:'#ae94dd',plt_import:'#2a3240'};
+const captions={blocked:"Blocked (CEGAR)",c_matched:'C matched',open:'Open',complete:'Rust verified',working:'Working',aside:'Set aside',plt_import:'PLT import'};
 let inventory=[],symbolIndex=new Map(),mapStatus={},focusIndex=0,filter='',cols=1,cell=4;
 const fmt=n=>n.toLocaleString('en-US');
 function inspectCell(){
   const fn=inventory[focusIndex];if(!fn)return;
   const status=mapStatus[fn]||'open';
-  el('selected').textContent=fn+' · '+captions[status];
-  el('defer').disabled=!state?.ready||status==='c_matched'||status==='complete'||status==='working';
+  el('selected').textContent=fn+' · '+(status==='plt_import'?'PLT import (PS4 PRX stub, non-game)':captions[status]);
+  el('defer').disabled=!state?.ready||status==='c_matched'||status==='complete'||status==='working'||status==='plt_import';
   el('defer').textContent=status==='aside'?'Restore to open':'Set aside';
 }
 function paint(){
   if(!inventory.length||!state)return;
   mapStatus=state.map_states||{};
-  const counts={blocked:0,c_matched:0,open:inventory.length,complete:0,working:0,aside:0};
-  for(const [fn,status] of Object.entries(mapStatus))if(symbolIndex.has(fn)){counts.open--;counts[status]++;}
-  el('completion').textContent=fmt(state.coverage?.either??counts.complete)+' / '+fmt(inventory.length)+' covered · '+fmt(state.coverage?.c??0)+' C matched · '+fmt(counts.complete)+' Rust verified';
-  el('progressMeter').max=inventory.length;el('progressMeter').value=state.coverage?.either??counts.complete;
+  const counts={blocked:0,c_matched:0,open:inventory.length,complete:0,working:0,aside:0,plt_import:0};
+  for(const [fn,status] of Object.entries(mapStatus))if(symbolIndex.has(fn)){counts.open--;counts[status]=(counts[status]||0)+1;}
+  const gameTotal=state.coverage?.game_total??(inventory.length-counts.plt_import);
+  const covered=state.coverage?.either??counts.complete;
+  const pct=gameTotal?((covered*100)/gameTotal).toFixed(1):'0.0';
+  el('completion').textContent=fmt(covered)+' / '+fmt(gameTotal)+' game funcs covered ('+pct+'%) · '+fmt(state.coverage?.c??0)+' C matched · '+fmt(counts.complete)+' Rust verified'+(counts.plt_import?' · '+fmt(counts.plt_import)+' PLT imports':'');
+  el('progressMeter').max=Math.max(1,gameTotal);el('progressMeter').value=covered;
   for(const [key,count] of Object.entries(counts)){
     let btn=el('legend').querySelector('[data-filter="'+key+'"]');
     if(!btn){btn=document.createElement('button');btn.dataset.filter=key;btn.onclick=()=>{filter=filter===key?'':key;paint();};el('legend').append(btn);}
