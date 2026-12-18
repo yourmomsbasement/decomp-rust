@@ -664,6 +664,247 @@ impl RetailDataImage {
         applied
     }
 }
+
+// ============================================================================
+// Stage A -> B -> C Native PC Split-VRAM Handle & Upload-Ring Layer
+// ============================================================================
+
+#[derive(Debug, Clone, Copy)]
+pub struct MemoryBudget {
+    pub host_ram_bytes: u64,
+    pub vram_budget_bytes: u64,
+    pub rebar_available: bool,
+}
+
+impl Default for MemoryBudget {
+    fn default() -> Self {
+        Self {
+            host_ram_bytes: 32 * 1024 * 1024 * 1024,
+            vram_budget_bytes: 16 * 1024 * 1024 * 1024,
+            rebar_available: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuBufferHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct GpuImageHandle(pub u64);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuMemoryHeap {
+    DeviceLocal,
+    HostVisibleCoherent,
+    DeviceLocalHostVisibleReBar,
+    ReadbackCached,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferUsage(pub u32);
+impl BufferUsage {
+    pub const VERTEX: Self = Self(1 << 0);
+    pub const INDEX: Self = Self(1 << 1);
+    pub const UNIFORM: Self = Self(1 << 2);
+    pub const STORAGE: Self = Self(1 << 3);
+    pub const INDIRECT: Self = Self(1 << 4);
+    pub const TRANSFER_SRC: Self = Self(1 << 5);
+    pub const TRANSFER_DST: Self = Self(1 << 6);
+    pub const fn union(self, other: Self) -> Self { Self(self.0 | other.0) }
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuBufferDesc {
+    pub size: u64,
+    pub usage: BufferUsage,
+    pub heap: GpuMemoryHeap,
+    pub label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct GpuImageDesc {
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
+    pub mip_levels: u32,
+    pub array_layers: u32,
+    pub vk_format: u32,
+    pub is_render_target: bool,
+    pub is_depth: bool,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct GpuResourceStats {
+    pub live_buffers: usize,
+    pub live_images: usize,
+    pub device_local_bytes: u64,
+    pub host_visible_bytes: u64,
+    pub pending_retirements: usize,
+    pub legacy_mappings: usize,
+}
+
+struct RegistryInner {
+    next_id: u64,
+    budget: MemoryBudget,
+    buffers: BTreeMap<GpuBufferHandle, GpuBufferDesc>,
+    images: BTreeMap<GpuImageHandle, GpuImageDesc>,
+    legacy_addr_map: BTreeMap<u64, (GpuBufferHandle, u64)>,
+    pending_buf_retire: Vec<(u64, GpuBufferHandle)>,
+    pending_img_retire: Vec<(u64, GpuImageHandle)>,
+}
+
+pub struct GpuResourceRegistry {
+    inner: Mutex<RegistryInner>,
+}
+
+impl GpuResourceRegistry {
+    pub fn global() -> &'static Self {
+        static REG: OnceLock<GpuResourceRegistry> = OnceLock::new();
+        REG.get_or_init(|| Self {
+            inner: Mutex::new(RegistryInner {
+                next_id: 1,
+                budget: MemoryBudget::default(),
+                buffers: BTreeMap::new(),
+                images: BTreeMap::new(),
+                legacy_addr_map: BTreeMap::new(),
+                pending_buf_retire: Vec::new(),
+                pending_img_retire: Vec::new(),
+            }),
+        })
+    }
+
+    pub fn set_budget(&self, budget: MemoryBudget) {
+        if let Ok(mut g) = self.inner.lock() { g.budget = budget; }
+    }
+
+    pub fn budget(&self) -> MemoryBudget {
+        self.inner.lock().map(|g| g.budget).unwrap_or_default()
+    }
+
+    pub fn create_buffer(&self, desc: GpuBufferDesc) -> GpuBufferHandle {
+        let mut g = self.inner.lock().unwrap();
+        let h = GpuBufferHandle(g.next_id);
+        g.next_id += 1;
+        g.buffers.insert(h, desc);
+        h
+    }
+
+    pub fn create_image(&self, desc: GpuImageDesc) -> GpuImageHandle {
+        let mut g = self.inner.lock().unwrap();
+        let h = GpuImageHandle(g.next_id);
+        g.next_id += 1;
+        g.images.insert(h, desc);
+        h
+    }
+
+    pub fn buffer_desc(&self, h: GpuBufferHandle) -> Option<GpuBufferDesc> {
+        self.inner.lock().ok()?.buffers.get(&h).cloned()
+    }
+
+    pub fn image_desc(&self, h: GpuImageHandle) -> Option<GpuImageDesc> {
+        self.inner.lock().ok()?.images.get(&h).cloned()
+    }
+
+    pub fn destroy_buffer_on_fence(&self, h: GpuBufferHandle, retire_fence: u64) {
+        if let Ok(mut g) = self.inner.lock() { g.pending_buf_retire.push((retire_fence, h)); }
+    }
+
+    pub fn destroy_image_on_fence(&self, h: GpuImageHandle, retire_fence: u64) {
+        if let Ok(mut g) = self.inner.lock() { g.pending_img_retire.push((retire_fence, h)); }
+    }
+
+    pub fn retire_completed_fence(&self, completed_fence: u64) -> usize {
+        let mut g = self.inner.lock().unwrap();
+        let mut freed = 0usize;
+        let mut keep_b = Vec::new();
+        for (f, h) in core::mem::take(&mut g.pending_buf_retire) {
+            if f <= completed_fence { if g.buffers.remove(&h).is_some() { freed += 1; } } else { keep_b.push((f, h)); }
+        }
+        g.pending_buf_retire = keep_b;
+        let mut keep_i = Vec::new();
+        for (f, h) in core::mem::take(&mut g.pending_img_retire) {
+            if f <= completed_fence { if g.images.remove(&h).is_some() { freed += 1; } } else { keep_i.push((f, h)); }
+        }
+        g.pending_img_retire = keep_i;
+        freed
+    }
+
+    pub fn register_legacy_mapping(&self, guest_base: u64, handle: GpuBufferHandle, size: u64) {
+        if let Ok(mut g) = self.inner.lock() { g.legacy_addr_map.insert(guest_base, (handle, size)); }
+    }
+
+    pub fn resolve_legacy_addr(&self, guest_addr: u64) -> Option<(GpuBufferHandle, u64)> {
+        let g = self.inner.lock().ok()?;
+        let (&base, &(handle, size)) = g.legacy_addr_map.range(..=guest_addr).next_back()?;
+        let off = guest_addr - base;
+        if off < size { Some((handle, off)) } else { None }
+    }
+
+    pub fn stats(&self) -> GpuResourceStats {
+        let g = self.inner.lock().unwrap();
+        let (mut dev, mut host) = (0u64, 0u64);
+        for b in g.buffers.values() {
+            match b.heap {
+                GpuMemoryHeap::DeviceLocal | GpuMemoryHeap::DeviceLocalHostVisibleReBar => dev += b.size,
+                GpuMemoryHeap::HostVisibleCoherent | GpuMemoryHeap::ReadbackCached => host += b.size,
+            }
+        }
+        GpuResourceStats {
+            live_buffers: g.buffers.len(),
+            live_images: g.images.len(),
+            device_local_bytes: dev,
+            host_visible_bytes: host,
+            pending_retirements: g.pending_buf_retire.len() + g.pending_img_retire.len(),
+            legacy_mappings: g.legacy_addr_map.len(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct UploadSlice {
+    pub handle: GpuBufferHandle,
+    pub offset: u64,
+    pub len: u64,
+    pub frame_index: u64,
+}
+
+pub struct DynamicUploadRing {
+    handle: GpuBufferHandle,
+    capacity: u64,
+    state: Mutex<(u64, u64)>,
+}
+
+impl DynamicUploadRing {
+    pub fn new(capacity: u64, label: &str) -> Self {
+        let cap = capacity.max(4096);
+        let heap = if GpuResourceRegistry::global().budget().rebar_available {
+            GpuMemoryHeap::DeviceLocalHostVisibleReBar
+        } else {
+            GpuMemoryHeap::HostVisibleCoherent
+        };
+        let handle = GpuResourceRegistry::global().create_buffer(GpuBufferDesc {
+            size: cap,
+            usage: BufferUsage::UNIFORM.union(BufferUsage::STORAGE).union(BufferUsage::VERTEX).union(BufferUsage::INDEX).union(BufferUsage::TRANSFER_SRC),
+            heap,
+            label: label.to_string(),
+        });
+        Self { handle, capacity: cap, state: Mutex::new((0, 0)) }
+    }
+
+    pub fn begin_frame(&self, frame_index: u64) {
+        if let Ok(mut s) = self.state.lock() { s.0 = 0; s.1 = frame_index; }
+    }
+
+    pub fn allocate(&self, size: u64, align: u64) -> Option<UploadSlice> {
+        let a = align.max(16).next_power_of_two();
+        let mut s = self.state.lock().ok()?;
+        let aligned = (s.0 + a - 1) & !(a - 1);
+        if aligned + size > self.capacity { return None; }
+        s.0 = aligned + size;
+        Some(UploadSlice { handle: self.handle, offset: aligned, len: size, frame_index: s.1 })
+    }
+}
 """
     )
 
@@ -800,6 +1041,71 @@ pub unsafe extern "sysv64" fn sceGnmSubmitAndFlipCommandBuffers(
 
 pub unsafe extern "sysv64" fn sceGnmWaitUntilSafeForRendering(_handle: i32, _buf_idx: i32) -> i32 {
     VulkanRenderer::global().wait_safe_for_rendering()
+}
+
+// ============================================================================
+// Stage A -> B -> C Native Vulkan Staging Uploader & Render Targets
+// ============================================================================
+
+use super::memory::{GpuBufferHandle, GpuImageHandle};
+
+#[derive(Debug, Clone)]
+pub enum StagingCopyOp {
+    BufferUpload { ticket: u64, dst: GpuBufferHandle, dst_offset: u64, byte_len: usize },
+    ImageUpload { ticket: u64, dst: GpuImageHandle, width: u32, height: u32, mip_level: u32, array_layer: u32, byte_len: usize },
+    BufferReadback { ticket: u64, src: GpuBufferHandle, src_offset: u64, byte_len: usize },
+}
+
+pub struct StagingUploader {
+    next_ticket: AtomicU64,
+    pending: Mutex<Vec<StagingCopyOp>>,
+}
+
+impl StagingUploader {
+    pub fn global() -> &'static Self {
+        static UP: OnceLock<StagingUploader> = OnceLock::new();
+        UP.get_or_init(|| Self { next_ticket: AtomicU64::new(1), pending: Mutex::new(Vec::new()) })
+    }
+
+    pub fn enqueue_buffer_upload(&self, dst: GpuBufferHandle, dst_offset: u64, data: &[u8]) -> u64 {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut q) = self.pending.lock() {
+            q.push(StagingCopyOp::BufferUpload { ticket, dst, dst_offset, byte_len: data.len() });
+        }
+        ticket
+    }
+
+    pub fn enqueue_image_upload(&self, dst: GpuImageHandle, width: u32, height: u32, mip_level: u32, array_layer: u32, data: &[u8]) -> u64 {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut q) = self.pending.lock() {
+            q.push(StagingCopyOp::ImageUpload { ticket, dst, width, height, mip_level, array_layer, byte_len: data.len() });
+        }
+        ticket
+    }
+
+    pub fn enqueue_readback(&self, src: GpuBufferHandle, src_offset: u64, byte_len: usize) -> u64 {
+        let ticket = self.next_ticket.fetch_add(1, Ordering::AcqRel);
+        if let Ok(mut q) = self.pending.lock() {
+            q.push(StagingCopyOp::BufferReadback { ticket, src, src_offset, byte_len });
+        }
+        ticket
+    }
+
+    pub fn flush_pending(&self) -> Vec<StagingCopyOp> {
+        core::mem::take(&mut *self.pending.lock().unwrap())
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.pending.lock().map(|q| q.len()).unwrap_or(0)
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct NativeRenderTarget {
+    pub color_attachments: Vec<GpuImageHandle>,
+    pub depth_attachment: Option<GpuImageHandle>,
+    pub width: u32,
+    pub height: u32,
 }
 """
     )

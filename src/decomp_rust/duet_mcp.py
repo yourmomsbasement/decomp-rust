@@ -264,11 +264,13 @@ class DuetMcpService:
             "win_vulkan_path_suffix": f"/mcp/WinVulkan/{self.win_vulkan_token}",
             "win_vulkan_prompt": (
                 "You are the Phase 4A Native Windows x86-64 + Vulkan Subsystem Architect for inFAMOUS Second Son, connected via /mcp/WinVulkan/<token>. "
-                "Work bottom-up through the 8 tiers (timers_qpc -> memory_alloc -> threading_jobs -> input_pad -> save_and_os -> file_io -> audio_video -> vulkan_renderer): "
-                "(1) call win_vulkan_status() to pick the next ready_to_work tier; "
-                "(2) call win_vulkan_overview(subsystem), win_vulkan_read_platform(), and win_vulkan_read(subsystem, target) to inspect boundary extern \"sysv64\" contracts and PS4 references; "
-                "(3) replace PS4 PRX/OS internals with clean native Windows x86-64 + Vulkan Rust 2021 plus #[cfg(test)] unit tests; "
-                "(4) iterate with win_vulkan_write_and_test(subsystem, files, mark_complete=false) until rustc + rustc --test pass, then finalize with mark_complete=true."
+                "Follow the 3-stage Native PC Architecture (returned by win_vulkan_status().native_pc_roadmap) to eliminate PS4 unified-memory constraints: "
+                "Stage A: implement Tiers 3-8 using crate::platform::memory::{GpuResourceRegistry, GpuBufferHandle, GpuImageHandle, DynamicUploadRing, MemoryBudget} and crate::platform::vulkan_gfx::{StagingUploader, NativeRenderTarget} (use legacy_addr_map ONLY at extern \"sysv64\" boundaries); "
+                "Stage B: build file_io asset loaders, vulkan_renderer render targets, and per-frame dynamic rings directly on native GpuBufferHandle/GpuImageHandle instead of raw PS4 Garlic/Onion pointers; "
+                "Stage C: retire PS4 shims cleanly. "
+                "Loop: (1) call win_vulkan_status() to pick a ready_to_work tier; "
+                "(2) inspect with win_vulkan_overview, win_vulkan_list_boundary_exports, win_vulkan_read_platform, and win_vulkan_read; "
+                "(3) iterate with win_vulkan_patch_file or win_vulkan_write_and_test(mark_complete=false) and win_vulkan_crate_check until rustc + rustc --test pass, then finalize with mark_complete=true."
             ),
             "docker_bridge_origin": f"http://172.17.0.1:{port}" if "172.17.0.1" in self.bound_hosts else "",
             "architect_prompt": (
@@ -1612,7 +1614,44 @@ class DuetMcpService:
                     }
             except (OSError, ValueError):
                 pass
-        return {"ok": True, "subsystems": rows, "manifest": manifest_summary}
+        return {
+            "ok": True,
+            "subsystems": rows,
+            "manifest": manifest_summary,
+            "native_pc_roadmap": {
+                "goal": "Eliminate PS4 unified-memory constraints completely so the game runs like a native Windows x86-64 + Vulkan 1.3 PC game.",
+                "platform_apis": {
+                    "platform/memory.rs": [
+                        "MemoryBudget (dynamic PC RAM + VRAM + ReBAR)",
+                        "GpuBufferHandle / GpuImageHandle (opaque native handles)",
+                        "GpuMemoryHeap (DeviceLocal / HostVisibleCoherent / DeviceLocalHostVisibleReBar / ReadbackCached)",
+                        "GpuResourceRegistry::global() (create_buffer/create_image/destroy_*_on_fence/retire_completed_fence + Stage-A legacy_addr_map)",
+                        "DynamicUploadRing (per-frame uniforms/skinning/particles/indirect)",
+                    ],
+                    "platform/vulkan_gfx.rs": [
+                        "StagingUploader::global() (enqueue_buffer_upload/enqueue_image_upload/enqueue_readback/flush_pending)",
+                        "NativeRenderTarget (color_attachments + depth_attachment using GpuImageHandle, zero PS4 tile modes)",
+                    ],
+                },
+                "stages": [
+                    {
+                        "stage": "A",
+                        "name": "Native Handle Layer + Working Baseline (Active Now)",
+                        "guidance": "Implement Tiers 3-8 natively using platform::memory::GpuResourceRegistry, DynamicUploadRing, and platform::vulkan_gfx::StagingUploader. Use register_legacy_mapping/resolve_legacy_addr ONLY at legacy extern \"sysv64\" boundaries.",
+                    },
+                    {
+                        "stage": "B",
+                        "name": "Replace Raw GPU Pointers in the 3 Engine Layers",
+                        "guidance": "Refactor (1) file_io asset loaders to upload via StagingUploader and store GpuBufferHandle/GpuImageHandle, (2) vulkan_renderer render targets to NativeRenderTarget + VkFormat (zero PS4 tile modes), and (3) per-frame dynamic buffers to DynamicUploadRing.",
+                    },
+                    {
+                        "stage": "C",
+                        "name": "Delete PS4 Shims",
+                        "guidance": "Remove sceGnm*, PM4 packet builders, Onion/Garlic pools, legacy_addr_map, and extern \"sysv64\" wrappers once Stage B is complete.",
+                    },
+                ],
+            },
+        }
 
     def _wv_read_platform(self, *, file: str = "", offset: int = 0) -> dict:
         pdir = (self.root / "windows-vulkan-crate" / "src" / "platform").resolve()
