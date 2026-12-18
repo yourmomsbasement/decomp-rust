@@ -90,6 +90,8 @@ HOT_PY_MODULES = (
     "efficiency",
     "work",
     "local_mcp",
+    "native_hw_runner",
+    "c_donor_diff",
 )
 
 # Core server files whose edits require a full process restart (never half-reloaded).
