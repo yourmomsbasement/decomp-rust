@@ -38,6 +38,8 @@ class TestLocalOpsMcp(unittest.TestCase):
             "local_team_control",
             "local_git_status",
             "local_processes",
+            "local_read_logs",
+            "local_run_golden_test",
         }
         self.assertEqual(names, expected)
 
@@ -88,6 +90,9 @@ class TestLocalOpsMcp(unittest.TestCase):
         ut_st = self.svc.call_tool("local_update_tools", {"action": "status"})
         self.assertTrue(ut_st["ok"])
 
+        logs = self.svc.call_tool("local_read_logs", {"source": "desktop", "lines": 5})
+        self.assertTrue(logs["ok"])
+
     def test_http_loopback_and_proxy_rejection(self) -> None:
         info = self.svc.start_http(port=0, background=True)
         try:
@@ -102,7 +107,7 @@ class TestLocalOpsMcp(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as r:
                 self.assertEqual(r.status, 200)
                 body = json.loads(r.read().decode())
-                self.assertEqual(len(body["result"]["tools"]), 15)
+                self.assertEqual(len(body["result"]["tools"]), 17)
                 for t in body["result"]["tools"]:
                     ann = t.get("annotations") or {}
                     self.assertIs(ann.get("destructiveHint"), False, t["name"])

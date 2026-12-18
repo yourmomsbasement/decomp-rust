@@ -519,6 +519,26 @@ class LocalOpsMcpService:
                 "description": "List running decomp_rust, replay_pool, decomp_cegar_rs, gtkwindow, and cloudflared processes plus loopback ports 43719-43725.",
                 "inputSchema": {"type": "object", "properties": {}},
             },
+            {
+                "name": "local_read_logs",
+                "description": "Tail recent log lines from the local desktop app (/tmp/decomp_desktop.log), detached control log (/tmp/decomp_desktop_ctl.log), or cloudflared Docker container (jolly_jepsen).",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": {
+                            "type": "string",
+                            "enum": ["desktop", "desktop_ctl", "cloudflared"],
+                            "description": "Log source (default: desktop).",
+                        },
+                        "lines": {"type": "integer", "description": "Number of tail lines (default: 60, max: 300)."},
+                    },
+                },
+            },
+            {
+                "name": "local_run_golden_test",
+                "description": "Run tests/test_synth_golden.py to verify zero revision drift and CEGAR soundness, returning structured pass/fail, verified counts, elapsed seconds, and output tail.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
         ]
 
     # ---- Tool Implementations ----------------------------------------------
@@ -1436,6 +1456,54 @@ class LocalOpsMcpService:
             pass
         return {"ok": True, "processes": procs, "loopback_ports": ports}
 
+    def _read_logs(self, *, source: str = "desktop", lines: int = 60) -> dict:
+        src = (source or "desktop").strip().lower()
+        n = max(1, min(int(lines or 60), 300))
+        if src == "cloudflared":
+            r = subprocess.run(
+                ["docker", "logs", "--tail", str(n), "jolly_jepsen"],
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+            txt = (r.stdout or "") + (r.stderr or "")
+            return {"ok": r.returncode == 0, "source": src, "lines": txt.splitlines()[-n:]}
+        path_map = {
+            "desktop": Path("/tmp/decomp_desktop.log"),
+            "desktop_ctl": Path("/tmp/decomp_desktop_ctl.log"),
+        }
+        p = path_map.get(src)
+        if p is None:
+            raise ValueError(f"Unknown log source: {source!r}")
+        if not p.is_file():
+            return {"ok": True, "source": src, "present": False, "lines": []}
+        txt = p.read_text(encoding="utf-8", errors="replace")
+        return {"ok": True, "source": src, "present": True, "lines": txt.splitlines()[-n:]}
+
+    def _run_golden_test(self) -> dict:
+        venv_py = self.repo_root / ".venv" / "bin" / "python"
+        py_exe = str(venv_py if venv_py.is_file() else Path(sys.executable))
+        test_path = self.repo_root / "tests" / "test_synth_golden.py"
+        t0 = time.monotonic()
+        r = subprocess.run(
+            [py_exe, str(test_path)],
+            cwd=self.repo_root,
+            env=self._desktop_launch_env(),
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        out_txt = (r.stdout or "") + ("\n" + r.stderr if r.stderr else "")
+        m = re.search(r"test_zero_revision_drift\s*\(total=(\d+),\s*verified=(\d+)\)", out_txt)
+        return {
+            "ok": r.returncode == 0,
+            "returncode": r.returncode,
+            "elapsed_s": round(time.monotonic() - t0, 2),
+            "total_functions": int(m.group(1)) if m else None,
+            "verified_functions": int(m.group(2)) if m else None,
+            "output_tail": out_txt.splitlines()[-25:],
+        }
+
     # ---- Tool Dispatch -----------------------------------------------------
 
     def call_tool(self, name: str, args: dict | None = None) -> dict:
@@ -1500,6 +1568,13 @@ class LocalOpsMcpService:
             return self._git_status(log_count=int(a.get("log_count", 10)))
         if name == "local_processes":
             return self._processes()
+        if name == "local_read_logs":
+            return self._read_logs(
+                source=str(a.get("source", "desktop")),
+                lines=int(a.get("lines", 60)),
+            )
+        if name == "local_run_golden_test":
+            return self._run_golden_test()
         raise ValueError(f"Unknown tool: {name}")
 
     # ---- JSON-RPC 2.0 Handler ----------------------------------------------

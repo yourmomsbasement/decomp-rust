@@ -53,9 +53,12 @@ _READONLY_TOOL_NAMES = frozenset({
     "rust_duet_precheck",
     "rust_duet_saved_source",
     "rust_duet_lookup",
+    "rust_duet_audit_context",
+    "rust_duet_queue_stats",
     "cegar_arch_clusters",
     "cegar_arch_trace_samples",
     "cegar_arch_read_rules",
+    "cegar_arch_read_harness",
     "cegar_arch_inspect_function",
     "cegar_arch_test_rules",
     "cegar_arch_history",
@@ -63,6 +66,8 @@ _READONLY_TOOL_NAMES = frozenset({
     "win_vulkan_overview",
     "win_vulkan_read",
     "win_vulkan_read_platform",
+    "win_vulkan_list_boundary_exports",
+    "win_vulkan_crate_check",
     "win_vulkan_lookup",
 })
 
@@ -404,6 +409,26 @@ class DuetMcpService:
                     "required": ["function"],
                 },
             },
+            {
+                "name": "rust_duet_audit_context",
+                "description": (
+                    "Fetch full diagnostic context for a claimed function (func_XXXXXXXX): addr_trace memory "
+                    "divergence ranges, hunt_schedule counterexamples/unmocked failures, abi_oracle caller/callee "
+                    "signatures, global_map atomic info, and vtable memberships."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "function": {"type": "string", "description": "Canonical symbol func_XXXXXXXX."},
+                    },
+                    "required": ["function"],
+                },
+            },
+            {
+                "name": "rust_duet_queue_stats",
+                "description": "Check remaining pending critical audit, readability polish, and active claim counts without claiming a target.",
+                "inputSchema": {"type": "object", "properties": {}},
+            },
         ]
 
     def _norm_func(self, fn: str) -> str:
@@ -717,7 +742,95 @@ class DuetMcpService:
                 reason=str(args.get("reason", "")),
                 worker=str(args.get("worker", "claude-duet")),
             )
+        if name == "rust_duet_audit_context":
+            return self._duet_audit_context(function=str(args.get("function", "")))
+        if name == "rust_duet_queue_stats":
+            return self._duet_queue_stats()
         raise ValueError(f"Unknown tool: {name}")
+
+    def _duet_audit_context(self, *, function: str) -> dict:
+        fn = self._norm_func(function)
+        out: dict = {"ok": True, "function": fn}
+        for key, rel, extractor in (
+            ("abi_oracle", "abi_oracle.json", lambda d: (d.get("functions") or {}).get(fn)),
+            ("atomic_function", "global_map.json", lambda d: (d.get("atomic_functions") or {}).get(fn)),
+        ):
+            p = self.root / rel
+            if p.is_file():
+                try:
+                    val = extractor(json.loads(p.read_text(encoding="utf-8")))
+                    if val:
+                        out[key] = val
+                except (OSError, ValueError):
+                    pass
+        at_p = self.root / "addr_trace_report.json"
+        if at_p.is_file():
+            try:
+                at = json.loads(at_p.read_text(encoding="utf-8"))
+                for rec in (at.get("results") or []):
+                    if rec.get("function") == fn:
+                        out["addr_trace"] = rec
+                        break
+            except (OSError, ValueError):
+                pass
+        hs_p = self.root / "hunt_schedule.json"
+        if hs_p.is_file():
+            try:
+                hs = json.loads(hs_p.read_text(encoding="utf-8"))
+                ce = [x for x in (hs.get("counterexamples") or []) if x.get("function") == fn]
+                uf = [x for x in (hs.get("unmocked_failures") or []) if x.get("function") == fn]
+                if ce or uf:
+                    out["hunt"] = {"counterexamples": ce, "unmocked_failures": uf}
+            except (OSError, ValueError):
+                pass
+        vt_p = self.root / "vtable_oracle.json"
+        if vt_p.is_file():
+            try:
+                vt = json.loads(vt_p.read_text(encoding="utf-8"))
+                hits = []
+                for vaddr, vinfo in (vt.get("vtables") or {}).items():
+                    slots = vinfo.get("slots") or vinfo.get("methods") or []
+                    if any(fn in str(s) for s in slots):
+                        hits.append({"vtable": vaddr, "slot_count": len(slots)})
+                        if len(hits) >= 8:
+                            break
+                if hits:
+                    out["vtable_memberships"] = hits
+            except (OSError, ValueError):
+                pass
+        with closing(self.board.connect()) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='readability_queue'").fetchone():
+                row = db.execute(
+                    "SELECT score, priority, reason, status FROM readability_queue WHERE function=?",
+                    (fn,),
+                ).fetchone()
+                if row:
+                    out["queue_entry"] = {
+                        "score": row[0],
+                        "priority": row[1],
+                        "reason": row[2],
+                        "status": row[3],
+                    }
+        return out
+
+    def _duet_queue_stats(self) -> dict:
+        out: dict = {"ok": True}
+        with closing(self.board.connect()) as db:
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='readability_queue'").fetchone():
+                out["pending_critical_audit"] = db.execute(
+                    "SELECT COUNT(*) FROM readability_queue WHERE status='pending' AND priority >= 190"
+                ).fetchone()[0]
+                out["pending_readability_polish"] = db.execute(
+                    "SELECT COUNT(*) FROM readability_queue WHERE status='pending' AND priority < 190"
+                ).fetchone()[0]
+                out["done_total"] = db.execute(
+                    "SELECT COUNT(*) FROM readability_queue WHERE status='done'"
+                ).fetchone()[0]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE name='duet_claims'").fetchone():
+                out["duet_claims"] = dict(
+                    db.execute("SELECT status, COUNT(*) FROM duet_claims GROUP BY status").fetchall()
+                )
+        return out
 
     # ---- Sole CEGAR Architect MCP Toolset (/mcp/CEGARArchitect/<token>) ----
 
@@ -851,6 +964,40 @@ class DuetMcpService:
                     "properties": {
                         "limit": {"type": "integer", "description": "Max history entries (default: 20, max: 50)."},
                     },
+                },
+            },
+            {
+                "name": "cegar_arch_read_harness",
+                "description": (
+                    "Read-only paginated inspection of cegar_harness.py or cegar_kb.py so you can see exact "
+                    "hook call sites (pre_seed_case, on_fault, extra_effect_values), ctx dict keys, and memory layouts."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "file": {
+                            "type": "string",
+                            "enum": ["cegar_harness.py", "cegar_kb.py"],
+                            "description": "Harness source file to inspect (default: cegar_harness.py).",
+                        },
+                        "offset": {"type": "integer", "description": "Character offset (default: 0)."},
+                        "limit": {"type": "integer", "description": "Max characters (default: 6000, max: 12000)."},
+                    },
+                },
+            },
+            {
+                "name": "cegar_arch_reprobe_blocked",
+                "description": (
+                    "Re-probe up to N blocked functions matching a cluster using the currently deployed "
+                    "cegar_rules.py, clearing preflight errors for any functions that now pass."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cluster": {"type": "string", "description": "Cluster category substring to re-probe."},
+                        "limit": {"type": "integer", "description": "Max blocked functions to probe (1..25, default: 10)."},
+                    },
+                    "required": ["cluster"],
                 },
             },
         ]
@@ -1189,7 +1336,75 @@ class DuetMcpService:
             )
         if name == "cegar_arch_history":
             return self._arch_history(limit=int(args.get("limit", 20)))
+        if name == "cegar_arch_read_harness":
+            return self._arch_read_harness(
+                file=str(args.get("file", "cegar_harness.py")),
+                offset=int(args.get("offset", 0)),
+                limit=int(args.get("limit", 6000)),
+            )
+        if name == "cegar_arch_reprobe_blocked":
+            return self._arch_reprobe_blocked(
+                cluster=str(args.get("cluster", "")),
+                limit=int(args.get("limit", 10)),
+            )
         raise ValueError(f"Unknown CEGAR Architect tool: {name}")
+
+    def _arch_read_harness(self, *, file: str = "cegar_harness.py", offset: int = 0, limit: int = 6000) -> dict:
+        allowed = {"cegar_harness.py", "cegar_kb.py"}
+        fname = (file or "cegar_harness.py").strip()
+        if fname not in allowed:
+            raise ValueError(f"file must be one of {sorted(allowed)}")
+        p = Path(__file__).resolve().parent / fname
+        src = p.read_text(encoding="utf-8")
+        off = max(0, int(offset or 0))
+        cap = max(500, min(int(limit or 6000), 12000))
+        chunk = src[off : off + cap]
+        return {
+            "ok": True,
+            "file": fname,
+            "total_chars": len(src),
+            "offset": off,
+            "next_offset": off + len(chunk),
+            "truncated": (off + len(chunk)) < len(src),
+            "content": chunk,
+        }
+
+    def _arch_reprobe_blocked(self, *, cluster: str, limit: int = 10) -> dict:
+        from . import blocker_triage, cegar_architect
+
+        q = (cluster or "").strip().lower()
+        if not q:
+            raise ValueError("cluster substring is required")
+        cap = max(1, min(int(limit or 10), 25))
+        cands: list[str] = []
+        with closing(self.board.connect()) as db:
+            for fn, err in db.execute(
+                "SELECT p.name, p.error FROM preflight p JOIN inventory_check i USING(name) "
+                "WHERE p.error IS NOT NULL AND i.size <= 3500 ORDER BY i.size ASC LIMIT 600"
+            ).fetchall():
+                norm_cat, _ = blocker_triage._normalize_cluster(err)
+                if q in norm_cat.lower():
+                    cands.append(fn)
+                    if len(cands) >= cap:
+                        break
+        if not cands:
+            return {"ok": True, "cluster": cluster, "probed": 0, "unlocked": [], "failed": []}
+
+        with self._architect_lock:
+            _g2_ok, g2_info = cegar_architect._run_gate2_cluster_benchmark(self.root, cands, min_unlocks=1)
+        unlocked = list(g2_info.get("unlocked") or [])
+        if unlocked:
+            with closing(self.board.connect()) as db, db:
+                for fn in unlocked:
+                    db.execute("DELETE FROM preflight WHERE name=?", (fn,))
+        return {
+            "ok": True,
+            "cluster": cluster,
+            "probed": len(cands),
+            "unlocked_count": len(unlocked),
+            "unlocked": unlocked,
+            "failed": (g2_info.get("failed") or [])[:10],
+        }
 
     # ---- Phase 4A Windows x86-64 + Vulkan Subsystem MCP (/mcp/WinVulkan/<token>) ----
 
@@ -1290,6 +1505,61 @@ class DuetMcpService:
                     },
                     "required": ["symbol"],
                 },
+            },
+            {
+                "name": "win_vulkan_list_boundary_exports",
+                "description": (
+                    "Paginated & searchable listing of ALL boundary_exports for a subsystem (since win_vulkan_overview "
+                    "truncates at 50, while threading_jobs has 528), including whether each symbol is already exported in `.rs` files."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subsystem": {"type": "string", "description": "Subsystem name."},
+                        "query": {"type": "string", "description": "Optional substring filter on symbol or signature."},
+                        "missing_only": {"type": "boolean", "description": "Return only boundary exports not yet declared in subsystem `.rs` files."},
+                        "offset": {"type": "integer", "description": "Pagination offset (default: 0)."},
+                        "limit": {"type": "integer", "description": "Page size (default: 80, max: 200)."},
+                    },
+                    "required": ["subsystem"],
+                },
+            },
+            {
+                "name": "win_vulkan_patch_file",
+                "description": (
+                    "Apply targeted search-and-replace edits to a `.rs` file inside `src/subsystems/<subsystem>/`, "
+                    "then run the exact same boundary ABI check + rustc compile + rustc --test gate as win_vulkan_write_and_test "
+                    "(avoids resending full 600-line files)."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "subsystem": {"type": "string", "description": "Target subsystem name."},
+                        "file": {"type": "string", "description": "Plain `.rs` filename inside the subsystem dir."},
+                        "edits": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "old_text": {"type": "string"},
+                                    "new_text": {"type": "string"},
+                                },
+                                "required": ["old_text", "new_text"],
+                            },
+                            "description": "Ordered exact-match replacements to apply.",
+                        },
+                        "mark_complete": {"type": "boolean", "description": "Mark subsystem complete if all checks pass (default: false)."},
+                    },
+                    "required": ["subsystem", "file", "edits"],
+                },
+            },
+            {
+                "name": "win_vulkan_crate_check",
+                "description": (
+                    "Run a combined rustc compile check across src/platform and ALL 8 src/subsystems/* modules together "
+                    "to catch duplicate symbol exports or cross-tier ABI/type conflicts."
+                ),
+                "inputSchema": {"type": "object", "properties": {}},
             },
         ]
 
@@ -1417,7 +1687,148 @@ class DuetMcpService:
             if not _FUNC_RE.fullmatch(sym):
                 raise ValueError(f"Expected func_XXXXXXXX, got {sym!r}")
             return library.lookup(self._get_project(), sym)
+        if name == "win_vulkan_list_boundary_exports":
+            return self._wv_list_boundary_exports(
+                subsystem=str(args.get("subsystem", "")).strip(),
+                query=str(args.get("query", "")),
+                missing_only=bool(args.get("missing_only", False)),
+                offset=int(args.get("offset", 0)),
+                limit=int(args.get("limit", 80)),
+            )
+        if name == "win_vulkan_patch_file":
+            return self._wv_patch_file(
+                subsystem=str(args.get("subsystem", "")).strip(),
+                file=str(args.get("file", "")).strip(),
+                edits=list(args.get("edits") or []),
+                mark_complete=bool(args.get("mark_complete", False)),
+            )
+        if name == "win_vulkan_crate_check":
+            return self._wv_crate_check()
         raise ValueError(f"Unknown WinVulkan tool: {name}")
+
+    def _wv_list_boundary_exports(
+        self,
+        *,
+        subsystem: str,
+        query: str = "",
+        missing_only: bool = False,
+        offset: int = 0,
+        limit: int = 80,
+    ) -> dict:
+        from . import windows_vulkan_port as wvp
+
+        if subsystem not in wvp.SUBSYSTEM_BY_NAME:
+            raise ValueError(f"Unknown subsystem {subsystem!r}")
+        sdir = (self.root / "windows-vulkan-crate" / "src" / "subsystems" / subsystem).resolve()
+        mp = sdir / "manifest.json"
+        if not mp.is_file():
+            raise ValueError(f"Subsystem manifest not found: {mp}")
+        manifest = json.loads(mp.read_text(encoding="utf-8"))
+        all_rs = "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in sdir.glob("*.rs"))
+        q = (query or "").strip().lower()
+        exports = manifest.get("boundary_exports") or []
+        enriched = []
+        missing_count = 0
+        for item in exports:
+            sym = str(item.get("function") or "")
+            declared = bool(
+                re.search(r'\bpub\s+(?:unsafe\s+)?extern\s+"(?:sysv64|C)"\s+fn\s+' + re.escape(sym) + r"\b", all_rs)
+                or re.search(r'#\[\s*export_name\s*=\s*"' + re.escape(sym) + r'"\s*\]', all_rs)
+            )
+            if not declared:
+                missing_count += 1
+            if missing_only and declared:
+                continue
+            if q and q not in json.dumps(item).lower():
+                continue
+            enriched.append({**item, "declared_in_rs": declared})
+        off = max(0, int(offset or 0))
+        cap = max(1, min(int(limit or 80), 200))
+        return {
+            "ok": True,
+            "subsystem": subsystem,
+            "total_boundary_exports": len(exports),
+            "missing_count": missing_count,
+            "matched": len(enriched),
+            "offset": off,
+            "items": enriched[off : off + cap],
+        }
+
+    def _wv_patch_file(
+        self,
+        *,
+        subsystem: str,
+        file: str,
+        edits: list[dict],
+        mark_complete: bool = False,
+    ) -> dict:
+        from . import windows_vulkan_port as wvp
+
+        if subsystem not in wvp.SUBSYSTEM_BY_NAME:
+            raise ValueError(f"Unknown subsystem {subsystem!r}")
+        if "/" in file or "\\" in file or ".." in file or not file.endswith(".rs"):
+            raise ValueError("file must be a plain `.rs` filename inside the subsystem directory")
+        if not edits:
+            raise ValueError("edits must be a non-empty list of {old_text, new_text}")
+        sdir = (self.root / "windows-vulkan-crate" / "src" / "subsystems" / subsystem).resolve()
+        fpath = (sdir / file).resolve()
+        if fpath.parent != sdir or not fpath.is_file():
+            raise ValueError(f"File not found: {file}")
+
+        with self._win_vulkan_lock:
+            text = fpath.read_text(encoding="utf-8")
+            for idx, ed in enumerate(edits):
+                old_t = str(ed.get("old_text") or "")
+                new_t = str(ed.get("new_text") or "")
+                if not old_t:
+                    raise ValueError(f"Edit #{idx}: old_text must be non-empty")
+                if old_t not in text:
+                    raise ValueError(f"Edit #{idx}: old_text not found in {file}")
+                text = text.replace(old_t, new_t, 1)
+            res = wvp.subsys_write_and_test(self.root, subsystem, {file: text}, mark_complete=mark_complete)
+            if res.get("ok") and mark_complete:
+                try:
+                    with closing(self.board.connect()) as db, db:
+                        db.execute("UPDATE win_subsystem_queue SET status='complete' WHERE subsystem=?", (subsystem,))
+                except sqlite3.Error:
+                    pass
+            return res
+
+    def _wv_crate_check(self) -> dict:
+        import subprocess
+        import tempfile
+        from . import polish_linker
+
+        dest = (self.root / "windows-vulkan-crate").resolve()
+        src_dir = dest / "src"
+        if not (src_dir / "platform").is_dir() or not (src_dir / "subsystems").is_dir():
+            return {"ok": False, "error": "windows-vulkan-crate/src not exported yet"}
+        tc = polish_linker.find_toolchain()
+        rustc = tc.get("rustc")
+        if not rustc:
+            return {"ok": False, "error": "rustc not found"}
+        t0 = time.monotonic()
+        with tempfile.TemporaryDirectory(dir=dest) as tmp:
+            tdir = Path(tmp)
+            tsrc = tdir / "src"
+            tsrc.mkdir()
+            os.symlink(src_dir / "platform", tsrc / "platform")
+            os.symlink(src_dir / "subsystems", tsrc / "subsystems")
+            lib_rs = tsrc / "lib.rs"
+            lib_rs.write_text("#![allow(warnings)]\npub mod platform;\npub mod subsystems;\n", encoding="utf-8")
+            out_rlib = tdir / "win_vulkan_all.rlib"
+            proc = subprocess.run(
+                [rustc, "--edition=2021", "--crate-name=win_vulkan_all", "--crate-type=rlib", str(lib_rs), "-o", str(out_rlib)],
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            return {
+                "ok": proc.returncode == 0,
+                "returncode": proc.returncode,
+                "elapsed_s": round(time.monotonic() - t0, 2),
+                "stderr": (proc.stderr or "")[-4000:],
+            }
 
     # ---- Streamable HTTP JSON-RPC 2.0 Dispatch -----------------------------
 

@@ -81,6 +81,8 @@ class TestCegarArchitectMcp(unittest.TestCase):
                 "cegar_arch_clusters",
                 "cegar_arch_trace_samples",
                 "cegar_arch_read_rules",
+                "cegar_arch_read_harness",
+                "cegar_arch_reprobe_blocked",
                 "cegar_arch_inspect_function",
                 "cegar_arch_test_rules",
                 "cegar_arch_submit_rules",
@@ -88,7 +90,7 @@ class TestCegarArchitectMcp(unittest.TestCase):
             },
         )
 
-        # Standard Duet endpoint still lists only Duet tools
+        # Standard Duet endpoint still lists only Duet tools (including audit_context & queue_stats)
         st, duet_rep = self._post(
             f"/mcp/{self.svc.token}",
             {"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}},
@@ -96,7 +98,23 @@ class TestCegarArchitectMcp(unittest.TestCase):
         self.assertEqual(st, 200)
         duet_names = {t["name"] for t in duet_rep["result"]["tools"]}
         self.assertIn("rust_duet_claim_work", duet_names)
+        self.assertIn("rust_duet_audit_context", duet_names)
+        self.assertIn("rust_duet_queue_stats", duet_names)
         self.assertNotIn("cegar_arch_submit_rules", duet_names)
+
+        _, r_qs = self._post(
+            f"/mcp/{self.svc.token}",
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {"name": "rust_duet_queue_stats", "arguments": {}}},
+        )
+        self.assertTrue(json.loads(r_qs["result"]["content"][0]["text"])["ok"])
+
+        _, r_rh = self._post(
+            arch_path,
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "cegar_arch_read_harness", "arguments": {"file": "cegar_harness.py", "limit": 1000}}},
+        )
+        d_rh = json.loads(r_rh["result"]["content"][0]["text"])
+        self.assertTrue(d_rh["ok"])
+        self.assertGreater(len(d_rh["content"]), 100)
 
     def test_read_rules_history_and_ast_rejection(self) -> None:
         arch_path = f"/mcp/CEGARArchitect/{self.svc.architect_token}"
@@ -165,9 +183,25 @@ class TestCegarArchitectMcp(unittest.TestCase):
                 "win_vulkan_read",
                 "win_vulkan_read_platform",
                 "win_vulkan_write_and_test",
+                "win_vulkan_patch_file",
+                "win_vulkan_list_boundary_exports",
+                "win_vulkan_crate_check",
                 "win_vulkan_lookup",
             },
         )
+
+        _, r_be = self._post(
+            wv_path,
+            {
+                "jsonrpc": "2.0",
+                "id": 235,
+                "method": "tools/call",
+                "params": {"name": "win_vulkan_list_boundary_exports", "arguments": {"subsystem": "threading_jobs", "limit": 10}},
+            },
+        )
+        d_be = json.loads(r_be["result"]["content"][0]["text"])
+        self.assertTrue(d_be["ok"])
+        self.assertGreater(d_be["total_boundary_exports"], 50)
 
         _, r_st = self._post(
             wv_path,
