@@ -2048,9 +2048,9 @@ def serve(root,port,desktop=False):
                     self.json(res)
                     return
                 if self.path=="/fixtures/generate/start":
-                    data = self.body() or {}
-                    cnt = data.get("count")
-                    reprobe = bool(data.get("reprobe_blocked", False))
+                    payload = json.loads(data) if data.strip() else {}
+                    cnt = payload.get("count")
+                    reprobe = bool(payload.get("reprobe_blocked", False))
                     try:
                         self.json(app.start_fixture_gen(count=cnt, reprobe_blocked=reprobe))
                     except ValueError as exc:
@@ -2117,8 +2117,8 @@ def serve(root,port,desktop=False):
                     self.json(app.duet.stats())
                     return
                 if self.path=="/win-vulkan/reset-subsystem":
-                    data = self.body()
-                    sub = str((data or {}).get("subsystem", "")).strip()
+                    payload = json.loads(data) if data.strip() else {}
+                    sub = str((payload or {}).get("subsystem", "")).strip()
                     if sub:
                         with closing(app.board.connect()) as db, db:
                             db.execute(
