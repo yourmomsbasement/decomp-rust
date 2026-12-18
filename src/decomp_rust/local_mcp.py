@@ -167,6 +167,25 @@ class LocalOpsMcpService:
         except (OSError, urllib.error.URLError, ValueError):
             return None
 
+    def _post_dashboard(self, path: str, body: dict | None = None, *, timeout: float = 30.0) -> dict:
+        data = json.dumps(body or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"{self.dashboard_url}{path}",
+            data=data,
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            try:
+                return json.loads(raw) if raw.strip() else {"ok": True, "status": resp.status}
+            except ValueError:
+                return {"ok": True, "status": resp.status, "body": raw[:500]}
+
+    def _get_dashboard(self, path: str, *, timeout: float = 5.0) -> dict:
+        with urllib.request.urlopen(f"{self.dashboard_url}{path}", timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+
     def _load_project_status_fast(self) -> dict[str, dict]:
         """Read project status quickly via revision_cache.json / Project.status()."""
         try:
@@ -371,8 +390,9 @@ class LocalOpsMcpService:
                 "name": "local_queue_manage",
                 "description": (
                     "Perform bounded, safe queue maintenance on assignments.sqlite: "
-                    "enqueue_audit (add critical audit functions), requeue_function (set back to pending), "
-                    "reset_stuck_jobs (clear working rows only when team is stopped), "
+                    "enqueue_audit (add critical audit functions), enqueue_polish (top up readability_queue "
+                    "with N unnamed verified functions), requeue_function (set back to pending), "
+                    "mark_done (mark function done), reset_stuck_jobs (clear working rows only when team is stopped), "
                     "reset_subsystem (reset an in_progress win_subsystem_queue tier back to pending)."
                 ),
                 "inputSchema": {
@@ -380,7 +400,14 @@ class LocalOpsMcpService:
                     "properties": {
                         "action": {
                             "type": "string",
-                            "enum": ["enqueue_audit", "requeue_function", "reset_stuck_jobs", "reset_subsystem"],
+                            "enum": [
+                                "enqueue_audit",
+                                "enqueue_polish",
+                                "requeue_function",
+                                "mark_done",
+                                "reset_stuck_jobs",
+                                "reset_subsystem",
+                            ],
                         },
                         "items": {
                             "type": "array",
@@ -396,8 +423,64 @@ class LocalOpsMcpService:
                             },
                             "description": "Items for enqueue_audit.",
                         },
-                        "function": {"type": "string", "description": "Target function for requeue_function."},
+                        "limit": {
+                            "type": "integer",
+                            "description": "Number of unnamed verified functions for enqueue_polish (default: 500, max: 2000).",
+                        },
+                        "function": {"type": "string", "description": "Target function for requeue_function or mark_done."},
                         "subsystem": {"type": "string", "description": "Target subsystem name for reset_subsystem."},
+                    },
+                    "required": ["action"],
+                },
+            },
+            {
+                "name": "local_app_control",
+                "description": (
+                    "Control the local decomp-rust desktop app lifecycle: status, start, stop, or restart. "
+                    "Preserves GUI DISPLAY/XAUTHORITY/RUSTC environment and verifies ports 43719/43720/43721."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["status", "start", "stop", "restart"],
+                            "description": "Lifecycle action (default: status).",
+                        },
+                        "port": {
+                            "type": "integer",
+                            "description": "Dashboard port when starting/restarting (default: 43719).",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "local_update_tools",
+                "description": (
+                    "Hot-swap Python tool modules and rebuild changed native accelerators without restarting the app "
+                    "(POST /tools/update), or inspect tool_reloader status / drain-restart."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["update", "status", "drain_restart", "cancel_drain"],
+                            "description": "Tool-reloader action (default: update).",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "local_team_control",
+                "description": "Start or stop the solver team or Duet MCP server on the live dashboard.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "action": {
+                            "type": "string",
+                            "enum": ["start", "stop", "duet_start", "duet_stop"],
+                        },
                     },
                     "required": ["action"],
                 },
@@ -1004,6 +1087,7 @@ class LocalOpsMcpService:
         *,
         action: str,
         items: list[dict] | None = None,
+        limit: int = 500,
         function: str = "",
         subsystem: str = "",
     ) -> dict:
@@ -1029,6 +1113,44 @@ class LocalOpsMcpService:
                     added += 1
             return {"ok": True, "action": action, "enqueued": added}
 
+        if action == "enqueue_polish":
+            cap = max(1, min(int(limit or 500), 2000))
+            st = self._load_project_status_fast()
+            verified = {fn for fn, info in st.items() if info.get("status") == "verified"}
+            with closing(self._connect_assignments_rw()) as conn, conn:
+                in_rq = {r[0] for r in conn.execute("SELECT function FROM readability_queue").fetchall()}
+                in_sn = {r[0] for r in conn.execute("SELECT function FROM symbol_names").fetchall()}
+                sz_map = dict(conn.execute("SELECT name, size FROM inventory_check").fetchall())
+                cands = list(verified - in_rq - in_sn)
+                cands.sort(
+                    key=lambda fn: (
+                        0 if 128 <= int(sz_map.get(fn) or 0) <= 2048 else 1,
+                        -min(int(sz_map.get(fn) or 0), 2048),
+                        fn,
+                    )
+                )
+                added = 0
+                for fn in cands[:cap]:
+                    sz = int(sz_map.get(fn) or 0)
+                    prio = 100.0 if 128 <= sz <= 2048 else 60.0
+                    cur = conn.execute(
+                        "INSERT OR IGNORE INTO readability_queue(function, score, priority, reason, status) "
+                        "VALUES(?,?,?,?, 'pending')",
+                        (fn, 65, prio, f"unnamed_function, readability_refactor ({sz} bytes)"),
+                    )
+                    if cur.rowcount:
+                        added += 1
+                pending_total = conn.execute(
+                    "SELECT COUNT(*) FROM readability_queue WHERE status='pending'"
+                ).fetchone()[0]
+            return {
+                "ok": True,
+                "action": action,
+                "enqueued": added,
+                "pending_total": pending_total,
+                "remaining_unnamed": max(0, len(cands) - added),
+            }
+
         if action == "requeue_function":
             fn = (function or "").strip()
             if not _FUNC_RE.fullmatch(fn):
@@ -1036,6 +1158,17 @@ class LocalOpsMcpService:
             with closing(self._connect_assignments_rw()) as conn, conn:
                 rc = conn.execute(
                     "UPDATE readability_queue SET status='pending' WHERE function=?",
+                    (fn,),
+                ).rowcount
+            return {"ok": True, "action": action, "function": fn, "updated": rc}
+
+        if action == "mark_done":
+            fn = (function or "").strip()
+            if not _FUNC_RE.fullmatch(fn):
+                raise ValueError(f"Invalid function name: {fn!r}")
+            with closing(self._connect_assignments_rw()) as conn, conn:
+                rc = conn.execute(
+                    "UPDATE readability_queue SET status='done' WHERE function=?",
                     (fn,),
                 ).rowcount
             return {"ok": True, "action": action, "function": fn, "updated": rc}
@@ -1060,6 +1193,183 @@ class LocalOpsMcpService:
             return {"ok": True, "action": action, "subsystem": sub, "updated": rc}
 
         raise ValueError(f"Unknown action: {action!r}")
+
+    def _find_desktop_pids(self) -> list[int]:
+        ps = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True, timeout=5)
+        pids: list[int] = []
+        for ln in ps.stdout.splitlines()[1:]:
+            parts = ln.strip().split(None, 1)
+            if len(parts) != 2 or not parts[0].isdigit():
+                continue
+            pid = int(parts[0])
+            cmd = parts[1]
+            if ("decomp_rust.cli" in cmd and " desktop" in cmd) or "decomp_rust/gtkwindow.py" in cmd:
+                pids.append(pid)
+        return pids
+
+    def _desktop_launch_env(self) -> dict[str, str]:
+        env = dict(os.environ)
+        env.setdefault("DISPLAY", ":0")
+        env.setdefault("XAUTHORITY", str(Path.home() / ".Xauthority"))
+        uid = os.getuid()
+        env.setdefault("XDG_RUNTIME_DIR", f"/run/user/{uid}")
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path=/run/user/{uid}/bus")
+        env["PYTHONPATH"] = str(self.repo_root / "src")
+        default_rustc = "/home/Trist/Documents/Codex/2026-12-07/https-github-com-larpcity-larp-https/work/rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin/rustc"
+        if not env.get("RUSTC") and Path(default_rustc).is_file():
+            env["RUSTC"] = default_rustc
+        return env
+
+    def _app_control(self, *, action: str = "status", port: int = DEFAULT_DASHBOARD_PORT) -> dict:
+        import signal
+
+        act = (action or "status").strip().lower()
+        bind_port = int(port or DEFAULT_DASHBOARD_PORT)
+        pids = self._find_desktop_pids()
+
+        if act == "status":
+            st = self._fetch_dashboard_state(timeout=1.5)
+            return {
+                "ok": True,
+                "action": "status",
+                "running": bool(pids),
+                "pids": pids,
+                "dashboard_online": st is not None,
+                "team_active": st.get("team_active") if st else None,
+            }
+
+        venv_py = self.repo_root / ".venv" / "bin" / "python"
+        py_exe = str(venv_py if venv_py.is_file() else Path(sys.executable))
+        self_pid = os.getpid()
+
+        # If invoked over the in-process HTTP server (43721) inside the desktop app itself,
+        # hand stop/restart to a tiny detached helper so we return a clean JSON-RPC response first.
+        if act in ("stop", "restart") and self_pid in pids:
+            helper_cmd = [
+                py_exe,
+                "-m",
+                "decomp_rust.local_mcp",
+                "--project",
+                str(self.root),
+                "--cli",
+                "local_app_control",
+                json.dumps({"action": act, "port": bind_port}),
+            ]
+            shell_cmd = (
+                f"sleep 0.35 && PYTHONPATH={str(self.repo_root / 'src')!r} "
+                + " ".join(subprocess.list2cmdline([c]) for c in helper_cmd)
+                + " >/tmp/decomp_desktop_ctl.log 2>&1"
+            )
+            subprocess.Popen(
+                ["bash", "-c", shell_cmd],
+                cwd=self.repo_root,
+                env=self._desktop_launch_env(),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            return {
+                "ok": True,
+                "action": act,
+                "scheduled": True,
+                "note": f"Detached {act} scheduled in 0.35s so this HTTP response completes cleanly.",
+            }
+
+        stopped_pids: list[int] = []
+        if act in ("stop", "restart"):
+            for pid in pids:
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                    stopped_pids.append(pid)
+                except OSError:
+                    pass
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and self._find_desktop_pids():
+                time.sleep(0.25)
+            if act == "stop":
+                rem = self._find_desktop_pids()
+                return {"ok": not rem, "action": "stop", "stopped_pids": stopped_pids, "remaining_pids": rem}
+
+        if act in ("start", "restart"):
+            existing = self._find_desktop_pids()
+            if existing and act == "start":
+                return {"ok": True, "action": "start", "already_running": True, "pids": existing}
+            log_fp = open("/tmp/decomp_desktop.log", "wb")
+            try:
+                proc = subprocess.Popen(
+                    [
+                        py_exe,
+                        "-m",
+                        "decomp_rust.cli",
+                        "--project",
+                        str(self.root),
+                        "desktop",
+                        "--port",
+                        str(bind_port),
+                    ],
+                    cwd=self.repo_root,
+                    env=self._desktop_launch_env(),
+                    stdin=subprocess.DEVNULL,
+                    stdout=log_fp,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                log_fp.close()
+            deadline = time.monotonic() + 10.0
+            online = False
+            while time.monotonic() < deadline:
+                if self._fetch_dashboard_state(timeout=1.0) is not None:
+                    online = True
+                    break
+                time.sleep(0.35)
+            return {
+                "ok": online,
+                "action": act,
+                "stopped_pids": stopped_pids,
+                "new_pid": proc.pid,
+                "dashboard_online": online,
+                "port": bind_port,
+            }
+
+        raise ValueError(f"Unknown app control action: {action!r}")
+
+    def _update_tools(self, *, action: str = "update") -> dict:
+        act = (action or "update").strip().lower()
+        if act == "status":
+            try:
+                return {"ok": True, "source": "dashboard", **self._get_dashboard("/tools/status")}
+            except Exception:
+                from . import tool_reloader
+
+                return {"ok": True, "source": "direct", **tool_reloader.status()}
+        if act == "update":
+            try:
+                return {"ok": True, "source": "dashboard", **self._post_dashboard("/tools/update", timeout=120.0)}
+            except Exception:
+                from . import tool_reloader
+
+                return {"source": "direct", **tool_reloader.update_tools()}
+        if act == "drain_restart":
+            return {"ok": True, "source": "dashboard", **self._post_dashboard("/tools/drain-restart")}
+        if act == "cancel_drain":
+            return {"ok": True, "source": "dashboard", **self._post_dashboard("/tools/cancel-drain")}
+        raise ValueError(f"Unknown update_tools action: {action!r}")
+
+    def _team_control(self, *, action: str) -> dict:
+        act = (action or "").strip().lower()
+        routes = {
+            "start": "/team/start",
+            "stop": "/team/stop",
+            "duet_start": "/duet/start",
+            "duet_stop": "/duet/stop",
+        }
+        route = routes.get(act)
+        if not route:
+            raise ValueError(f"Unknown team control action: {action!r}")
+        res = self._post_dashboard(route, timeout=15.0)
+        return {"ok": True, "action": act, "response": res}
 
     def _git_status(self, *, log_count: int = 10) -> dict:
         n = max(1, min(int(log_count or 10), 50))
@@ -1154,9 +1464,19 @@ class LocalOpsMcpService:
             return self._queue_manage(
                 action=str(a.get("action", "")),
                 items=a.get("items"),
+                limit=int(a.get("limit", 500)),
                 function=str(a.get("function", "")),
                 subsystem=str(a.get("subsystem", "")),
             )
+        if name == "local_app_control":
+            return self._app_control(
+                action=str(a.get("action", "status")),
+                port=int(a.get("port", DEFAULT_DASHBOARD_PORT)),
+            )
+        if name == "local_update_tools":
+            return self._update_tools(action=str(a.get("action", "update")))
+        if name == "local_team_control":
+            return self._team_control(action=str(a.get("action", "")))
         if name == "local_git_status":
             return self._git_status(log_count=int(a.get("log_count", 10)))
         if name == "local_processes":

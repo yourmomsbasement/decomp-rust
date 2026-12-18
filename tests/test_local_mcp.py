@@ -33,6 +33,9 @@ class TestLocalOpsMcp(unittest.TestCase):
             "local_oracle_query",
             "local_list_reports",
             "local_queue_manage",
+            "local_app_control",
+            "local_update_tools",
+            "local_team_control",
             "local_git_status",
             "local_processes",
         }
@@ -78,6 +81,13 @@ class TestLocalOpsMcp(unittest.TestCase):
         self.assertTrue(gs["ok"])
         self.assertGreaterEqual(len(gs["recent_commits"]), 1)
 
+        app_st = self.svc.call_tool("local_app_control", {"action": "status"})
+        self.assertTrue(app_st["ok"])
+        self.assertIn("running", app_st)
+
+        ut_st = self.svc.call_tool("local_update_tools", {"action": "status"})
+        self.assertTrue(ut_st["ok"])
+
     def test_http_loopback_and_proxy_rejection(self) -> None:
         info = self.svc.start_http(port=0, background=True)
         try:
@@ -92,7 +102,7 @@ class TestLocalOpsMcp(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as r:
                 self.assertEqual(r.status, 200)
                 body = json.loads(r.read().decode())
-                self.assertEqual(len(body["result"]["tools"]), 12)
+                self.assertEqual(len(body["result"]["tools"]), 15)
 
             # Proxy header must be rejected with 403
             for bad_headers in (
