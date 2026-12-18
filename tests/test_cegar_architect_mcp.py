@@ -17,6 +17,8 @@ class TestCegarArchitectMcp(unittest.TestCase):
     def setUpClass(cls) -> None:
         from decomp_rust.cli import Project
 
+        cls._flag = PROJECT_ROOT / "duet_enabled.flag"
+        cls._prev_flag = cls._flag.read_text() if cls._flag.is_file() else None
         cls.board = team.WorkBoard(PROJECT_ROOT)
         cls.svc = duet_mcp.DuetMcpService(
             PROJECT_ROOT,
@@ -29,6 +31,8 @@ class TestCegarArchitectMcp(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls.svc.stop()
+        if cls._prev_flag is not None:
+            cls._flag.write_text(cls._prev_flag)
 
     def _post(self, path: str, payload: dict, headers: dict | None = None) -> tuple[int, dict]:
         hdrs = {"Content-Type": "application/json", **(headers or {})}

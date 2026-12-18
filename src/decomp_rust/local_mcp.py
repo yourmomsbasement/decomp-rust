@@ -172,7 +172,7 @@ class LocalOpsMcpService:
         req = urllib.request.Request(
             f"{self.dashboard_url}{path}",
             data=data,
-            headers={"Content-Type": "application/json"},
+            headers={"Content-Type": "application/json", "Origin": self.dashboard_url},
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=timeout) as resp:
