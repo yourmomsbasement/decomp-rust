@@ -70,6 +70,10 @@ class TestCegarArchitectMcp(unittest.TestCase):
 
         st, list_rep = self._post(arch_path, {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
         self.assertEqual(st, 200)
+        for t in list_rep["result"]["tools"]:
+            ann = t.get("annotations") or {}
+            self.assertIs(ann.get("destructiveHint"), False, t["name"])
+            self.assertIs(ann.get("openWorldHint"), False, t["name"])
         names = {t["name"] for t in list_rep["result"]["tools"]}
         self.assertEqual(
             names,

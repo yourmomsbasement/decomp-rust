@@ -68,6 +68,25 @@ _PROXY_HEADERS = (
 )
 _LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
 
+_RO_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_SAFE_WRITE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_LOCAL_WRITE_TOOLS = frozenset({
+    "local_queue_manage",
+    "local_app_control",
+    "local_update_tools",
+    "local_team_control",
+})
+
 _AUDIT_FILES = {
     "addr_trace": "addr_trace_report.json",
     "hunt_schedule": "hunt_schedule.json",
@@ -1515,7 +1534,15 @@ class LocalOpsMcpService:
         if method == "ping":
             return {"jsonrpc": "2.0", "id": rid, "result": {}}, session_id
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": rid, "result": {"tools": self.tool_schemas()}}, session_id
+            tools = []
+            for s in self.tool_schemas():
+                item = dict(s)
+                if "annotations" not in item:
+                    item["annotations"] = dict(
+                        _SAFE_WRITE_ANNOTATIONS if item.get("name") in _LOCAL_WRITE_TOOLS else _RO_ANNOTATIONS
+                    )
+                tools.append(item)
+            return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}, session_id
         if method == "tools/call":
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}

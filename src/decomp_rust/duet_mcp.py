@@ -37,6 +37,46 @@ RELEASE_COOLDOWN_SECONDS = 14400  # 4-hour cooldown before re-serving a released
 _FUNC_RE = re.compile(r"^func_[0-9A-Fa-f]{8}$")
 _SYM_RE = re.compile(r"^(?:func_[0-9A-Fa-f]{8}|D_[0-9A-Fa-f]{6,16})$")
 
+_RO_ANNOTATIONS = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_SAFE_WRITE_ANNOTATIONS = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_READONLY_TOOL_NAMES = frozenset({
+    "rust_duet_precheck",
+    "rust_duet_saved_source",
+    "rust_duet_lookup",
+    "cegar_arch_clusters",
+    "cegar_arch_trace_samples",
+    "cegar_arch_read_rules",
+    "cegar_arch_inspect_function",
+    "cegar_arch_test_rules",
+    "cegar_arch_history",
+    "win_vulkan_status",
+    "win_vulkan_overview",
+    "win_vulkan_read",
+    "win_vulkan_read_platform",
+    "win_vulkan_lookup",
+})
+
+
+def _attach_annotations(schemas: list[dict]) -> list[dict]:
+    out = []
+    for s in schemas:
+        item = dict(s)
+        if "annotations" not in item:
+            ann = _RO_ANNOTATIONS if item.get("name") in _READONLY_TOOL_NAMES else _SAFE_WRITE_ANNOTATIONS
+            item["annotations"] = dict(ann)
+        out.append(item)
+    return out
+
 
 def _token_path(root: Path) -> Path:
     return Path(root) / "duet_mcp_token.txt"
@@ -1441,11 +1481,11 @@ class DuetMcpService:
             return {"jsonrpc": "2.0", "id": rid, "result": {}}, session_id
         if method == "tools/list":
             if role == "cegar_architect":
-                tools = self.architect_tool_schemas()
+                tools = _attach_annotations(self.architect_tool_schemas())
             elif role == "win_vulkan":
-                tools = self.win_vulkan_tool_schemas()
+                tools = _attach_annotations(self.win_vulkan_tool_schemas())
             else:
-                tools = self.tool_schemas()
+                tools = _attach_annotations(self.tool_schemas())
             return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}, session_id
         if method == "tools/call":
             tname = str(params.get("name") or "")

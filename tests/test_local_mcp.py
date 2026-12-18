@@ -103,6 +103,10 @@ class TestLocalOpsMcp(unittest.TestCase):
                 self.assertEqual(r.status, 200)
                 body = json.loads(r.read().decode())
                 self.assertEqual(len(body["result"]["tools"]), 15)
+                for t in body["result"]["tools"]:
+                    ann = t.get("annotations") or {}
+                    self.assertIs(ann.get("destructiveHint"), False, t["name"])
+                    self.assertIs(ann.get("openWorldHint"), False, t["name"])
 
             # Proxy header must be rejected with 403
             for bad_headers in (
