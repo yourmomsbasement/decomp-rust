@@ -130,6 +130,8 @@ class DuetMcpService:
         self.token = load_or_create_token(self.root)
         self.architect_token = load_or_create_architect_token(self.root)
         self.server: ThreadingHTTPServer | None = None
+        self.extra_servers: list[ThreadingHTTPServer] = []
+        self.bound_hosts: list[str] = []
         self.thread: threading.Thread | None = None
         self.port: int = 0
         self.sessions: dict[str, float] = {}
@@ -183,6 +185,7 @@ class DuetMcpService:
         return {
             "running": self.running,
             "host": "127.0.0.1",
+            "bound_hosts": list(self.bound_hosts) if self.bound_hosts else ["127.0.0.1"],
             "port": port,
             "token": self.token,
             "local_url": f"http://127.0.0.1:{port}/mcp/{self.token}",
@@ -190,6 +193,7 @@ class DuetMcpService:
             "architect_token": self.architect_token,
             "architect_local_url": f"http://127.0.0.1:{port}/mcp/CEGARArchitect/{self.architect_token}",
             "architect_path_suffix": f"/mcp/CEGARArchitect/{self.architect_token}",
+            "docker_bridge_origin": f"http://172.17.0.1:{port}" if "172.17.0.1" in self.bound_hosts else "",
             "architect_prompt": (
                 "You are connected as the sole CEGAR Harness Architect via /mcp/CEGARArchitect/<token> (no separate researcher needed). "
                 "Loop: (1) call cegar_arch_clusters to pick the highest-yield cegar_harness blocker cluster; "
@@ -1331,12 +1335,37 @@ class DuetMcpService:
                         else:
                             self._send_json(200, rep, sid)
 
-            srv = ThreadingHTTPServer(("127.0.0.1", bind_port), DuetHandler)
+            primary_host = (os.environ.get("DECOMP_DUET_HOST") or "127.0.0.1").strip() or "127.0.0.1"
+            srv = ThreadingHTTPServer((primary_host, bind_port), DuetHandler)
             srv.daemon_threads = True
             self.server = srv
             self.port = srv.server_address[1]
+            self.bound_hosts = [primary_host]
+            self.extra_servers = []
             self.thread = threading.Thread(target=srv.serve_forever, name="duet-mcp", daemon=True)
             self.thread.start()
+
+            # Also bind local Docker bridge gateway (172.17.0.1) so a local cloudflared
+            # Docker container on bridge networking can reach port 43720 without exposing
+            # the port on LAN eth0. Disable with DECOMP_DUET_NO_DOCKER=1 or override via
+            # DECOMP_DUET_EXTRA_HOSTS="ip1,ip2".
+            if primary_host == "127.0.0.1" and os.environ.get("DECOMP_DUET_NO_DOCKER") != "1":
+                extra_raw = os.environ.get("DECOMP_DUET_EXTRA_HOSTS", "172.17.0.1")
+                for ehost in (h.strip() for h in extra_raw.split(",") if h.strip()):
+                    if ehost in self.bound_hosts:
+                        continue
+                    try:
+                        esrv = ThreadingHTTPServer((ehost, self.port), DuetHandler)
+                        esrv.daemon_threads = True
+                        self.extra_servers.append(esrv)
+                        self.bound_hosts.append(ehost)
+                        threading.Thread(
+                            target=esrv.serve_forever,
+                            name=f"duet-mcp-{ehost}",
+                            daemon=True,
+                        ).start()
+                    except OSError:
+                        pass
             try:
                 (self.root / "duet_enabled.flag").write_text(f"{self.port}\n")
             except OSError:
@@ -1346,11 +1375,14 @@ class DuetMcpService:
     def stop(self) -> dict:
         with self.lock:
             srv = self.server
+            extras = list(self.extra_servers)
             self.server = None
-            if srv is not None:
+            self.extra_servers = []
+            self.bound_hosts = []
+            for s in ([srv] if srv is not None else []) + extras:
                 try:
-                    srv.shutdown()
-                    srv.server_close()
+                    s.shutdown()
+                    s.server_close()
                 except OSError:
                     pass
             self.thread = None
