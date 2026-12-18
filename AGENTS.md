@@ -69,6 +69,7 @@ When Codex launches a solver/tooler/orchestrator/reviewer, `Dashboard.launch()` 
   - **Loopback-Only Streamable HTTP** (auto-started by dashboard on `http://127.0.0.1:43721/mcp`, strictly rejects non-loopback `Host` and proxy/tunnel headers with HTTP 403): `PYTHONPATH=src .venv/bin/python -m decomp_rust.cli --project .decomp-rust local-mcp --http`
   - **One-shot CLI**: `PYTHONPATH=src .venv/bin/python -m decomp_rust.cli --project .decomp-rust local-mcp --cli local_queue_summary '{}'`
   - **Tools**: `local_dashboard_status`, `local_queue_summary`, `local_db_schema`, `local_db_query`, `local_function_inspect`, `local_search_functions`, `local_audit_summary`, `local_oracle_query`, `local_list_reports`, `local_queue_manage`, `local_git_status`, `local_processes`.
+- **Cloud Sole CEGAR Architect MCP (`duet_mcp.py`)**: `/mcp/CEGARArchitect/<token>` (separate 256-bit token in `.decomp-rust/cegar_architect_mcp_token.txt`) on the Duet MCP server (`127.0.0.1:43720`, works through Cloudflare Tunnel). Exposes 7 sole-architect tools (`cegar_arch_clusters`, `cegar_arch_trace_samples`, `cegar_arch_read_rules`, `cegar_arch_inspect_function`, `cegar_arch_test_rules`, `cegar_arch_submit_rules`, `cegar_arch_history`) scoped strictly to `cegar_rules.py` with AST safety + 4-gate verification + auto-rollback + hot-swap.
 - **Git Workflow**: Commit all repository changes to `origin` (`https://github.com/yourmomsbasement/decomp-rust`) with clear commit messages referencing what changed and what tests passed.
 
 ---

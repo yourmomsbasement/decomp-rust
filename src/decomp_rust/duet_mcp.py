@@ -42,8 +42,27 @@ def _token_path(root: Path) -> Path:
     return Path(root) / "duet_mcp_token.txt"
 
 
+def _architect_token_path(root: Path) -> Path:
+    return Path(root) / "cegar_architect_mcp_token.txt"
+
+
 def load_or_create_token(root: Path, *, rotate: bool = False) -> str:
     p = _token_path(root)
+    if not rotate and p.is_file():
+        tok = p.read_text().strip()
+        if len(tok) >= 32:
+            return tok
+    tok = secrets.token_urlsafe(32)
+    p.write_text(tok + "\n")
+    try:
+        os.chmod(p, 0o600)
+    except OSError:
+        pass
+    return tok
+
+
+def load_or_create_architect_token(root: Path, *, rotate: bool = False) -> str:
+    p = _architect_token_path(root)
     if not rotate and p.is_file():
         tok = p.read_text().strip()
         if len(tok) >= 32:
@@ -107,7 +126,9 @@ class DuetMcpService:
         self.board = board
         self._on_verified = on_verified
         self.lock = threading.RLock()
+        self._architect_lock = threading.Lock()
         self.token = load_or_create_token(self.root)
+        self.architect_token = load_or_create_architect_token(self.root)
         self.server: ThreadingHTTPServer | None = None
         self.thread: threading.Thread | None = None
         self.port: int = 0
@@ -166,6 +187,17 @@ class DuetMcpService:
             "token": self.token,
             "local_url": f"http://127.0.0.1:{port}/mcp/{self.token}",
             "path_suffix": f"/mcp/{self.token}",
+            "architect_token": self.architect_token,
+            "architect_local_url": f"http://127.0.0.1:{port}/mcp/CEGARArchitect/{self.architect_token}",
+            "architect_path_suffix": f"/mcp/CEGARArchitect/{self.architect_token}",
+            "architect_prompt": (
+                "You are connected as the sole CEGAR Harness Architect via /mcp/CEGARArchitect/<token> (no separate researcher needed). "
+                "Loop: (1) call cegar_arch_clusters to pick the highest-yield cegar_harness blocker cluster; "
+                "(2) call cegar_arch_trace_samples and cegar_arch_inspect_function to diagnose the exact fault/disassembly; "
+                "(3) call cegar_arch_read_rules to inspect src/decomp_rust/cegar_rules.py; "
+                "(4) iterate on candidate cegar_rules.py with cegar_arch_test_rules (sandboxed dry-run, auto-rolled back); "
+                "(5) once unlocks >= 1 and mutation checks pass, deploy through all 4 gates with cegar_arch_submit_rules."
+            ),
             "tunnel_cmd": f"cloudflared tunnel --url http://127.0.0.1:{port}",
             "claimed_active": claimed,
             "verified_total": verified,
@@ -611,9 +643,487 @@ class DuetMcpService:
             )
         raise ValueError(f"Unknown tool: {name}")
 
+    # ---- Sole CEGAR Architect MCP Toolset (/mcp/CEGARArchitect/<token>) ----
+
+    def architect_tool_schemas(self) -> list[dict]:
+        return [
+            {
+                "name": "cegar_arch_clusters",
+                "description": (
+                    "Triage blocked functions and holds into root-cause clusters ranked by count, "
+                    "plus recent cegar_architect_history.json entries so you can pick the highest-yield "
+                    "cegar_harness cluster without repeating rejected hypotheses."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "fixability": {
+                            "type": "string",
+                            "enum": ["cegar_harness", "all"],
+                            "description": "Filter by fixability (default: cegar_harness).",
+                        },
+                        "refresh_kb": {
+                            "type": "boolean",
+                            "description": "Re-bootstrap Layer-1 Callee KB from fixtures first (default: false).",
+                        },
+                        "limit": {
+                            "type": "integer",
+                            "description": "Max clusters to return (default: 20, max: 50).",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "cegar_arch_trace_samples",
+                "description": (
+                    "Trace up to 6 representative blocked functions with Unicorn/CEGAR to inspect exact "
+                    "fault addresses, registers, memory layout, and retail disassembly around the fault. "
+                    "Provide either a cluster category substring OR explicit function names."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "cluster": {
+                            "type": "string",
+                            "description": "Cluster category substring from cegar_arch_clusters.",
+                        },
+                        "functions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Optional explicit list of 1..6 func_XXXXXXXX names to trace.",
+                        },
+                        "max_samples": {
+                            "type": "integer",
+                            "description": "Number of samples to trace (1..6, default: 5).",
+                        },
+                    },
+                },
+            },
+            {
+                "name": "cegar_arch_read_rules",
+                "description": (
+                    "Read the current src/decomp_rust/cegar_rules.py source code, Layer-1 Callee KB summary, "
+                    "and AST safety contract (required hooks, forbidden imports/calls, 28 KB limit)."
+                ),
+                "inputSchema": {"type": "object", "properties": {}},
+            },
+            {
+                "name": "cegar_arch_inspect_function",
+                "description": (
+                    "Inspect retail disassembly, ABI oracle signature/callers/callees, and Layer-1 Callee KB "
+                    "entries for any func_XXXXXXXX so you can research root causes directly as sole architect."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "function": {"type": "string", "description": "Canonical symbol func_XXXXXXXX."},
+                        "max_insns": {"type": "integer", "description": "Max disassembly instructions (default: 120, max: 300)."},
+                    },
+                    "required": ["function"],
+                },
+            },
+            {
+                "name": "cegar_arch_test_rules",
+                "description": (
+                    "Dry-run benchmark a candidate src/decomp_rust/cegar_rules.py through AST safety, "
+                    "py_compile, Gate 1 (frozen-runner SHA guard), and Gate 2 (cluster unlock benchmark + "
+                    "reject_control mutation check). ALWAYS rolls back cegar_rules.py afterward."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "Full candidate cegar_rules.py source."},
+                        "sample_functions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "1..6 blocked func_XXXXXXXX names to benchmark.",
+                        },
+                        "min_unlocks": {"type": "integer", "description": "Minimum unlocks target (default: 1)."},
+                    },
+                    "required": ["source", "sample_functions"],
+                },
+            },
+            {
+                "name": "cegar_arch_submit_rules",
+                "description": (
+                    "Run full 4-gate closed-loop verification on a candidate src/decomp_rust/cegar_rules.py "
+                    "(AST safety + Gate 1 frozen-runner SHA + Gate 2 cluster unlocks & mutation soundness + "
+                    "Gate 3 & 4 full golden regression suite & speed guard). Auto-deploys and hot-swaps live "
+                    "workers on pass, or automatically rolls back on any gate failure."
+                ),
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "source": {"type": "string", "description": "Full candidate cegar_rules.py source."},
+                        "hypothesis": {"type": "string", "description": "Concise 1-2 sentence root-cause & fix summary."},
+                        "cluster": {"type": "string", "description": "Target blocker cluster category name."},
+                        "sample_functions": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "1..6 blocked func_XXXXXXXX names from the target cluster.",
+                        },
+                        "min_unlocks": {"type": "integer", "description": "Minimum unlocks required in Gate 2 (default: 1)."},
+                    },
+                    "required": ["source", "hypothesis", "sample_functions"],
+                },
+            },
+            {
+                "name": "cegar_arch_history",
+                "description": "Return recent cegar_architect_history.json entries (accepted/rejected/skipped) and Callee KB stats.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "limit": {"type": "integer", "description": "Max history entries (default: 20, max: 50)."},
+                    },
+                },
+            },
+        ]
+
+    def _arch_clusters(self, *, fixability: str = "cegar_harness", refresh_kb: bool = False, limit: int = 20) -> dict:
+        from . import blocker_triage, cegar_architect, cegar_kb
+
+        project = self._get_project()
+        kb_stats = (
+            cegar_kb.bootstrap_from_fixtures(self.root)
+            if (refresh_kb or not cegar_kb.kb_path(self.root).is_file())
+            else cegar_kb.summary(self.root)
+        )
+        triage = blocker_triage.run_blocker_triage(project, self.board)
+        clusters = list(triage.get("clusters") or [])
+        if fixability == "cegar_harness":
+            clusters = [c for c in clusters if c.get("fixability") == "cegar_harness"]
+        cap = max(1, min(int(limit or 20), 50))
+        hist = cegar_architect.load_history(self.root)[-15:]
+        return {
+            "ok": True,
+            "kb_stats": kb_stats,
+            "total_clusters": len(clusters),
+            "clusters": clusters[:cap],
+            "recent_history": [
+                {
+                    "timestamp": h.get("timestamp"),
+                    "cluster": h.get("cluster"),
+                    "status": h.get("status"),
+                    "hypothesis": str(h.get("hypothesis") or "")[:180],
+                    "unlocked": h.get("unlocked_samples") or [],
+                    "error": str(h.get("error") or "")[:180],
+                }
+                for h in hist
+            ],
+        }
+
+    def _arch_trace_samples(
+        self,
+        *,
+        cluster: str = "",
+        functions: list[str] | None = None,
+        max_samples: int = 5,
+    ) -> dict:
+        from . import blocker_triage, cegar_architect
+
+        project = self._get_project()
+        cap = max(1, min(int(max_samples or 5), 6))
+        sample_fns: list[str] = []
+        matched_cat = cluster
+
+        if functions:
+            for fn in functions[:cap]:
+                s = str(fn).strip()
+                if not _FUNC_RE.fullmatch(s):
+                    raise ValueError(f"Invalid function name: {s!r}")
+                if s not in sample_fns:
+                    sample_fns.append(s)
+        elif cluster:
+            triage = blocker_triage.run_blocker_triage(project, self.board)
+            q = cluster.strip().lower()
+            matched = [c for c in (triage.get("clusters") or []) if q in str(c.get("category") or "").lower()]
+            if not matched:
+                raise ValueError(f"No blocker cluster matched {cluster!r}")
+            target = matched[0]
+            matched_cat = target.get("category") or cluster
+            sample_fns = [
+                e["function"]
+                for e in (target.get("examples") or [])
+                if isinstance(e, dict) and e.get("function")
+            ][:cap]
+            if len(sample_fns) < cap:
+                try:
+                    with closing(self.board.connect()) as db:
+                        for fn, err in db.execute(
+                            "SELECT p.name, p.error FROM preflight p JOIN inventory_check i USING(name) "
+                            "WHERE p.error IS NOT NULL AND i.size <= 2500 ORDER BY i.size LIMIT 400"
+                        ).fetchall():
+                            if fn in sample_fns:
+                                continue
+                            norm_cat, _ = blocker_triage._normalize_cluster(err)
+                            if norm_cat == matched_cat:
+                                sample_fns.append(fn)
+                                if len(sample_fns) >= cap:
+                                    break
+                except sqlite3.Error:
+                    pass
+        else:
+            raise ValueError("Provide either cluster or functions")
+
+        traces = cegar_architect._trace_cluster_samples(project, sample_fns, max_samples=cap)
+        return {
+            "ok": True,
+            "cluster": matched_cat,
+            "sampled_functions": sample_fns,
+            "traces": traces,
+        }
+
+    def _arch_read_rules(self) -> dict:
+        from . import cegar_architect, cegar_kb
+
+        src = cegar_architect._RULES_PATH.read_text(encoding="utf-8")
+        return {
+            "ok": True,
+            "path": "src/decomp_rust/cegar_rules.py",
+            "bytes": len(src),
+            "max_bytes": 28_000,
+            "required_hooks": list(cegar_architect._REQUIRED_HOOKS),
+            "forbidden_imports": sorted(cegar_architect._FORBIDDEN_IMPORTS),
+            "forbidden_calls": sorted(cegar_architect._FORBIDDEN_CALLS),
+            "kb_stats": cegar_kb.summary(self.root),
+            "source": src,
+        }
+
+    def _arch_inspect_function(self, *, function: str, max_insns: int = 120) -> dict:
+        from . import cegar_kb, elf_image
+
+        fn = (function or "").strip()
+        if not _FUNC_RE.fullmatch(fn):
+            raise ValueError(f"Expected func_XXXXXXXX, got {fn!r}")
+        cap = max(16, min(int(max_insns or 120), 300))
+        project = self._get_project()
+        out: dict = {"ok": True, "function": fn}
+
+        try:
+            img = elf_image.ElfImage.cached(project.data)
+            info = img.inspect(fn)
+            if isinstance(info, dict):
+                insns = info.get("instructions") or info.get("disasm") or []
+                out["size"] = info.get("size")
+                out["vaddr"] = info.get("vaddr") or info.get("address")
+                out["disasm_count"] = len(insns)
+                out["disasm"] = insns[:cap]
+        except Exception as exc:
+            out["disasm_error"] = str(exc)[:200]
+
+        oracle_p = self.root / "abi_oracle.json"
+        if oracle_p.is_file():
+            try:
+                oracle = json.loads(oracle_p.read_text(encoding="utf-8"))
+                finfo = (oracle.get("functions") or {}).get(fn)
+                if finfo:
+                    out["abi_oracle"] = finfo
+            except (OSError, ValueError):
+                pass
+
+        try:
+            kb_p = cegar_kb.kb_path(self.root)
+            if kb_p.is_file():
+                kb_data = json.loads(kb_p.read_text(encoding="utf-8"))
+                entry = (kb_data.get("callees") or kb_data.get("functions") or {}).get(fn)
+                if entry:
+                    out["callee_kb"] = entry
+        except (OSError, ValueError):
+            pass
+
+        return out
+
+    def _arch_eval_rules(
+        self,
+        *,
+        source: str,
+        sample_functions: list[str],
+        min_unlocks: int = 1,
+        deploy: bool = False,
+        hypothesis: str = "",
+        cluster: str = "",
+    ) -> dict:
+        import py_compile
+        from . import cegar_architect, tool_reloader
+
+        fns = [str(f).strip() for f in (sample_functions or []) if str(f).strip()][:6]
+        if not fns or any(not _FUNC_RE.fullmatch(f) for f in fns):
+            raise ValueError("sample_functions must contain 1..6 valid func_XXXXXXXX names")
+        min_u = max(1, min(int(min_unlocks or 1), len(fns)))
+
+        t0 = time.monotonic()
+        result: dict = {
+            "ok": False,
+            "mode": "submit" if deploy else "dry_run",
+            "status": "rejected",
+            "timestamp": round(time.time(), 1),
+            "cluster": cluster or "cloud_architect",
+            "model": "cloud-cegar-architect-mcp",
+            "hypothesis": (hypothesis or "")[:300],
+            "sample_functions": fns,
+            "gates": {},
+            "unlocked_samples": [],
+            "deployed": False,
+            "error": "",
+        }
+
+        ast_err = cegar_architect.validate_rules_source(source)
+        if ast_err:
+            result["gates"]["ast_safety"] = {"passed": False, "error": ast_err}
+            result["error"] = f"AST safety gate failed: {ast_err}"
+            result["elapsed_s"] = round(time.monotonic() - t0, 2)
+            return result
+        result["gates"]["ast_safety"] = {"passed": True}
+
+        with self._architect_lock:
+            rules_path = cegar_architect._RULES_PATH
+            backup_src = rules_path.read_text(encoding="utf-8")
+            accepted = False
+            try:
+                drifted_pre = tool_reloader.check_frozen_drift()
+                if drifted_pre:
+                    raise ValueError(f"Aborted: frozen runner files drifted before test ({', '.join(drifted_pre)})")
+
+                rules_path.write_text(source, encoding="utf-8")
+                py_compile.compile(str(rules_path), doraise=True)
+
+                # Gate 1: Frozen-runner SHA drift guard
+                drifted_after = tool_reloader.check_frozen_drift()
+                g1_ok = not drifted_after
+                result["gates"]["gate1_frozen_drift"] = {"passed": g1_ok, "drifted": drifted_after}
+                if not g1_ok:
+                    raise ValueError(f"Gate 1 failed: frozen runner drift {drifted_after}")
+
+                # Gate 2: Cluster unlock benchmark + reject_control mutation check
+                g2_ok, g2_info = cegar_architect._run_gate2_cluster_benchmark(
+                    self.root, fns, min_unlocks=min_u
+                )
+                result["gates"]["gate2_cluster_unlock"] = {"passed": g2_ok, **g2_info}
+                result["unlocked_samples"] = g2_info.get("unlocked") or []
+                if not g2_ok:
+                    rstats = g2_info.get("rule_stats") or {}
+                    r_errs = rstats.get("errors") or []
+                    err_msg = f"Gate 2 failed: unlocked {len(result['unlocked_samples'])}/{len(fns)} (need >= {min_u})"
+                    if r_errs:
+                        err_msg += f" · rule error: {r_errs[0][:120]}"
+                    result["error"] = err_msg
+                elif not deploy:
+                    result["ok"] = True
+                    result["status"] = "dry_run_passed"
+                else:
+                    # Gate 3 & 4: Full golden regression + soundness + speed guard
+                    g3_ok, g3_info = cegar_architect._run_gate3_golden_suite(self.root)
+                    result["gates"]["gate3_golden_and_speed"] = g3_info
+                    if not g3_ok:
+                        raise ValueError(
+                            f"Gate 3/4 failed: golden={g3_info.get('passed')} "
+                            f"speed_ok={g3_info.get('speed_ok')} ({g3_info.get('elapsed_s')}s)"
+                        )
+                    accepted = True
+                    result["ok"] = True
+                    result["status"] = "accepted"
+            except Exception as exc:
+                result["status"] = "rejected"
+                result["error"] = str(exc)[:300]
+            finally:
+                if not accepted:
+                    rules_path.write_text(backup_src, encoding="utf-8")
+                    try:
+                        py_compile.compile(str(rules_path), doraise=True)
+                    except Exception:
+                        pass
+
+            if accepted:
+                try:
+                    upd = tool_reloader.update_tools()
+                    result["hot_swap"] = {
+                        "ok": upd.get("ok"),
+                        "epoch": upd.get("epoch"),
+                        "message": upd.get("message"),
+                    }
+                    result["deployed"] = bool(upd.get("ok"))
+                except Exception as exc:
+                    result["hot_swap"] = {"ok": False, "error": str(exc)[:160]}
+                if self._on_verified is not None:
+                    try:
+                        self._on_verified()
+                    except Exception:
+                        pass
+
+        result["elapsed_s"] = round(time.monotonic() - t0, 2)
+        if deploy:
+            try:
+                cegar_architect._append_history(self.root, result)
+            except Exception:
+                pass
+        return result
+
+    def _arch_history(self, *, limit: int = 20) -> dict:
+        from . import cegar_architect, cegar_kb
+
+        cap = max(1, min(int(limit or 20), 50))
+        hist = cegar_architect.load_history(self.root)
+        return {
+            "ok": True,
+            "total": len(hist),
+            "kb_stats": cegar_kb.summary(self.root),
+            "history": hist[-cap:],
+        }
+
+    def call_architect_tool(self, name: str, args: dict | None = None) -> dict:
+        args = args or {}
+        with self.lock:
+            self.total_calls += 1
+            self.last_call_at = time.time()
+            self.last_call_tool = name
+        if name == "cegar_arch_clusters":
+            return self._arch_clusters(
+                fixability=str(args.get("fixability", "cegar_harness")),
+                refresh_kb=bool(args.get("refresh_kb", False)),
+                limit=int(args.get("limit", 20)),
+            )
+        if name == "cegar_arch_trace_samples":
+            return self._arch_trace_samples(
+                cluster=str(args.get("cluster", "")),
+                functions=args.get("functions"),
+                max_samples=int(args.get("max_samples", 5)),
+            )
+        if name == "cegar_arch_read_rules":
+            return self._arch_read_rules()
+        if name == "cegar_arch_inspect_function":
+            return self._arch_inspect_function(
+                function=str(args.get("function", "")),
+                max_insns=int(args.get("max_insns", 120)),
+            )
+        if name == "cegar_arch_test_rules":
+            return self._arch_eval_rules(
+                source=str(args.get("source", "")),
+                sample_functions=list(args.get("sample_functions") or []),
+                min_unlocks=int(args.get("min_unlocks", 1)),
+                deploy=False,
+            )
+        if name == "cegar_arch_submit_rules":
+            return self._arch_eval_rules(
+                source=str(args.get("source", "")),
+                sample_functions=list(args.get("sample_functions") or []),
+                min_unlocks=int(args.get("min_unlocks", 1)),
+                deploy=True,
+                hypothesis=str(args.get("hypothesis", "")),
+                cluster=str(args.get("cluster", "")),
+            )
+        if name == "cegar_arch_history":
+            return self._arch_history(limit=int(args.get("limit", 20)))
+        raise ValueError(f"Unknown CEGAR Architect tool: {name}")
+
     # ---- Streamable HTTP JSON-RPC 2.0 Dispatch -----------------------------
 
-    def handle_jsonrpc(self, req: dict, session_id: str | None) -> tuple[dict | None, str | None]:
+    def handle_jsonrpc(
+        self,
+        req: dict,
+        session_id: str | None,
+        *,
+        role: str = "duet",
+    ) -> tuple[dict | None, str | None]:
         if not isinstance(req, dict):
             return {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request"}}, session_id
         rid = req.get("id")
@@ -629,25 +1139,43 @@ class DuetMcpService:
             sid = session_id or secrets.token_hex(16)
             with self.lock:
                 self.sessions[sid] = time.time()
-            res = {
-                "protocolVersion": proto,
-                "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": "decomp-rust-duet", "version": "1.0.0"},
-                "instructions": (
-                    "Sandboxed inFAMOUS Second Son Rust decompilation verifier. "
-                    "Call rust_duet_claim_work to lease targets, then submit verified Rust 2021 via rust_duet_verify."
-                ),
-            }
+            if role == "cegar_architect":
+                res = {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "decomp-rust-cegar-architect", "version": "1.0.0"},
+                    "instructions": (
+                        "Sole CEGAR Harness Architect MCP for inFAMOUS Second Son (no separate researcher). "
+                        "Use cegar_arch_clusters, cegar_arch_trace_samples, cegar_arch_inspect_function, and "
+                        "cegar_arch_read_rules to diagnose blocker clusters, iterate with cegar_arch_test_rules "
+                        "(dry-run), and deploy safely through all 4 gates via cegar_arch_submit_rules."
+                    ),
+                }
+            else:
+                res = {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {"listChanged": False}},
+                    "serverInfo": {"name": "decomp-rust-duet", "version": "1.0.0"},
+                    "instructions": (
+                        "Sandboxed inFAMOUS Second Son Rust decompilation verifier. "
+                        "Call rust_duet_claim_work to lease targets, then submit verified Rust 2021 via rust_duet_verify."
+                    ),
+                }
             return {"jsonrpc": "2.0", "id": rid, "result": res}, sid
         if method == "ping":
             return {"jsonrpc": "2.0", "id": rid, "result": {}}, session_id
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": rid, "result": {"tools": self.tool_schemas()}}, session_id
+            tools = self.architect_tool_schemas() if role == "cegar_architect" else self.tool_schemas()
+            return {"jsonrpc": "2.0", "id": rid, "result": {"tools": tools}}, session_id
         if method == "tools/call":
             tname = str(params.get("name") or "")
             targs = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
             try:
-                data = self.call_tool(tname, targs)
+                data = (
+                    self.call_architect_tool(tname, targs)
+                    if role == "cegar_architect"
+                    else self.call_tool(tname, targs)
+                )
                 res = {
                     "content": [{"type": "text", "text": json.dumps(data, separators=(",", ":"))}],
                     "isError": False,
@@ -668,19 +1196,34 @@ class DuetMcpService:
 
     # ---- Isolated HTTP Server Lifecycle ------------------------------------
 
-    def _check_auth(self, path: str, auth_header: str) -> bool:
+    def _check_auth_role(self, path: str, auth_header: str) -> str | None:
         clean = path.split("?", 1)[0].rstrip("/")
-        # 1. Secret URL path: /mcp/<token>
+        lower = clean.lower()
+        # 1. Dedicated CEGAR Architect endpoint: /mcp/CEGARArchitect/<token> or Bearer on /mcp/CEGARArchitect
+        arch_prefix = "/mcp/cegararchitect/"
+        if lower.startswith(arch_prefix):
+            path_tok = clean[len(arch_prefix):]
+            if path_tok and "/" not in path_tok and hmac.compare_digest(path_tok, self.architect_token):
+                return "cegar_architect"
+            return None
+        if lower == "/mcp/cegararchitect" and auth_header.startswith("Bearer "):
+            hdr_tok = auth_header[7:].strip()
+            if hdr_tok and hmac.compare_digest(hdr_tok, self.architect_token):
+                return "cegar_architect"
+            return None
+        # 2. Standard Duet solver endpoint: /mcp/<token> or Bearer on /mcp
         if clean.startswith("/mcp/"):
             path_tok = clean[len("/mcp/"):]
-            if path_tok and hmac.compare_digest(path_tok, self.token):
-                return True
-        # 2. Static Bearer header on /mcp
+            if path_tok and "/" not in path_tok and hmac.compare_digest(path_tok, self.token):
+                return "duet"
         if clean == "/mcp" and auth_header.startswith("Bearer "):
             hdr_tok = auth_header[7:].strip()
             if hdr_tok and hmac.compare_digest(hdr_tok, self.token):
-                return True
-        return False
+                return "duet"
+        return None
+
+    def _check_auth(self, path: str, auth_header: str) -> bool:
+        return self._check_auth_role(path, auth_header) is not None
 
     def start(self, port: int | None = None) -> dict:
         with self.lock:
@@ -728,7 +1271,8 @@ class DuetMcpService:
                     self._send_empty(204)
 
                 def do_GET(self):
-                    if not svc._check_auth(self.path, self.headers.get("Authorization") or ""):
+                    role = svc._check_auth_role(self.path, self.headers.get("Authorization") or "")
+                    if not role:
                         self._send_json(401, {"error": "Unauthorized"})
                         return
                     accept = (self.headers.get("Accept") or "").lower()
@@ -736,10 +1280,12 @@ class DuetMcpService:
                         # Per MCP Streamable HTTP spec, return 405 when server has no unsolicited SSE stream
                         self._send_empty(405)
                         return
-                    self._send_json(200, {"ok": True, "service": "decomp-rust-duet-mcp", "protocol": "2025-03-26"})
+                    svc_name = "decomp-rust-cegar-architect-mcp" if role == "cegar_architect" else "decomp-rust-duet-mcp"
+                    self._send_json(200, {"ok": True, "service": svc_name, "role": role, "protocol": "2025-03-26"})
 
                 def do_DELETE(self):
-                    if not svc._check_auth(self.path, self.headers.get("Authorization") or ""):
+                    role = svc._check_auth_role(self.path, self.headers.get("Authorization") or "")
+                    if not role:
                         self._send_json(401, {"error": "Unauthorized"})
                         return
                     sid = self.headers.get("Mcp-Session-Id")
@@ -749,7 +1295,8 @@ class DuetMcpService:
                     self._send_empty(200)
 
                 def do_POST(self):
-                    if not svc._check_auth(self.path, self.headers.get("Authorization") or ""):
+                    role = svc._check_auth_role(self.path, self.headers.get("Authorization") or "")
+                    if not role:
                         self._send_json(401, {"error": "Unauthorized"})
                         return
                     try:
@@ -770,7 +1317,7 @@ class DuetMcpService:
                     if isinstance(payload, list):
                         replies = []
                         for item in payload:
-                            rep, sid = svc.handle_jsonrpc(item, sid)
+                            rep, sid = svc.handle_jsonrpc(item, sid, role=role)
                             if rep is not None:
                                 replies.append(rep)
                         if not replies:
@@ -778,7 +1325,7 @@ class DuetMcpService:
                         else:
                             self._send_json(200, replies, sid)
                     else:
-                        rep, sid = svc.handle_jsonrpc(payload, sid)
+                        rep, sid = svc.handle_jsonrpc(payload, sid, role=role)
                         if rep is None:
                             self._send_empty(202, sid)
                         else:
