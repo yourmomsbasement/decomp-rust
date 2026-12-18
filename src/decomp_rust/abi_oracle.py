@@ -876,7 +876,8 @@ def audit_sentinel_5a_returns(project) -> dict[str, Any]:
                 # legitimately leave __stack_chk_guard (0x5a5a5a5a5a5a5a5a in replay) in rax on return.
                 is_canary = False
                 try:
-                    _img = elf_image.ElfImage.cached(project.data)
+                    from . import elf_image as _elf_img
+                    _img = _elf_img.ElfImage.cached(project.data)
                     _res = _img.inspect(fn)
                     _insns = _res[-1] if isinstance(_res, tuple) else _res
                     is_canary = any(i.mnemonic == "call" and i.op_str.strip() == "0x984360" for i in _insns)
