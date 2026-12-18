@@ -101,6 +101,13 @@ class Dashboard:
                 self.duet.start()
             except OSError:
                 pass
+        from . import local_mcp
+        self.local_ops_mcp = local_mcp.LocalOpsMcpService(self.root)
+        if os.environ.get("DECOMP_NO_LOCAL_MCP") != "1":
+            try:
+                self.local_ops_mcp.start_http(background=True)
+            except OSError:
+                pass
         tool_reloader.init_baseline()
         inv_file=WEB/"functions.json"
         inventory=json.loads(inv_file.read_text()) if inv_file.is_file() else {"addresses":[],"names":{}}

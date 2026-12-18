@@ -1142,16 +1142,20 @@ def main():
             sub.add_argument("run")
             sub.add_argument("dest",type=Path)
     try:
-        from . import addr_trace, footprint_diff, hunt_scheduler
+        from . import addr_trace, footprint_diff, hunt_scheduler, local_mcp
         footprint_diff.register_cli(subs)
         hunt_scheduler.register_cli(subs)
         addr_trace.register_cli(subs)
+        local_mcp.register_cli(subs)
     except ImportError:
         pass
     a = parser.parse_args()
     if a.project is None:
         a.project = Path(".decomp-rust") if a.action == "init" else _default_project()
     try:
+        if a.action == "local-mcp":
+            from . import local_mcp
+            return local_mcp.run_cli(a)
         if a.action in ("desktop","ui"):
             from .dashboard import serve
             return serve(a.project,a.port,desktop=a.action=="desktop")

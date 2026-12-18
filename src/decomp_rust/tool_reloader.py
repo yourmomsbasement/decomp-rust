@@ -89,6 +89,7 @@ HOT_PY_MODULES = (
     "routing",
     "efficiency",
     "work",
+    "local_mcp",
 )
 
 # Core server files whose edits require a full process restart (never half-reloaded).

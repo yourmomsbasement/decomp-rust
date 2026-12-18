@@ -64,6 +64,12 @@ When Codex launches a solver/tooler/orchestrator/reviewer, `Dashboard.launch()` 
   DECOMP_MCP_TOKEN=<token> src/decomp_rust/decomp_mcp_rs \
     --url http://127.0.0.1:<port> --role solver --cli rust_status '{}'
   ```
+- **Local-Only Operations & Diagnostics MCP (`local_mcp.py`)** — for local coding agents (Antigravity, Claude Code, Codex, Gemini CLI) to inspect dashboard status, SQLite schemas/read-only queries, queues, audit reports, oracles, git status, and processes without writing ad-hoc scripts:
+  - **Stdio MCP** (zero open ports): `PYTHONPATH=src .venv/bin/python -m decomp_rust.local_mcp --project .decomp-rust`
+  - **Loopback-Only Streamable HTTP** (auto-started by dashboard on `http://127.0.0.1:43721/mcp`, strictly rejects non-loopback `Host` and proxy/tunnel headers with HTTP 403): `PYTHONPATH=src .venv/bin/python -m decomp_rust.cli --project .decomp-rust local-mcp --http`
+  - **One-shot CLI**: `PYTHONPATH=src .venv/bin/python -m decomp_rust.cli --project .decomp-rust local-mcp --cli local_queue_summary '{}'`
+  - **Tools**: `local_dashboard_status`, `local_queue_summary`, `local_db_schema`, `local_db_query`, `local_function_inspect`, `local_search_functions`, `local_audit_summary`, `local_oracle_query`, `local_list_reports`, `local_queue_manage`, `local_git_status`, `local_processes`.
+- **Git Workflow**: Commit all repository changes to `origin` (`https://github.com/yourmomsbasement/decomp-rust`) with clear commit messages referencing what changed and what tests passed.
 
 ---
 
