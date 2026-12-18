@@ -851,6 +851,7 @@ def audit_sentinel_5a_returns(project) -> dict[str, Any]:
     mod_re = re.compile(r"^pub mod m_(func_[0-9A-Fa-f]+) \{", re.M)
     critical: list[dict[str, Any]] = []
     benign_void: list[str] = []
+    benign_stack_canary: list[str] = []
     other_mention: list[str] = []
 
     lc_src = project.root / "linked-crate" / "src"
@@ -870,8 +871,12 @@ def audit_sentinel_5a_returns(project) -> dict[str, Any]:
             cr_gp = int(info.get("cr_gp", 0))
             cr_xmm = int(info.get("cr_xmm", 0))
             ret_k = info.get("ret", "unknown")
-            # Confirm it's actually returned (appears near return or last expr)
-            if cr_gp > 0:
+            callees = info.get("callees") or {}
+            # Void functions with stack-canary epilogues (`call __stack_chk_fail` = func_00984360)
+            # legitimately leave __stack_chk_guard (0x5a5a5a5a5a5a5a5a in replay) in rax on return.
+            if "func_00984360" in callees:
+                benign_stack_canary.append(fn)
+            elif cr_gp > 0:
                 critical.append({
                     "function": fn,
                     "cr_gp": cr_gp,
@@ -885,9 +890,10 @@ def audit_sentinel_5a_returns(project) -> dict[str, Any]:
 
     critical.sort(key=lambda x: (-x["cr_gp"], x["function"]))
     report = {
-        "total_sentinel_5a": len(critical) + len(benign_void) + len(other_mention),
+        "total_sentinel_5a": len(critical) + len(benign_void) + len(benign_stack_canary) + len(other_mention),
         "critical_caller_reads_rax": len(critical),
         "benign_void": len(benign_void),
+        "benign_stack_canary": len(benign_stack_canary),
         "other": len(other_mention),
         "critical": critical,
     }
