@@ -1204,6 +1204,20 @@ function renderWinVulkan(d){
       return c;
     }));
   }
+  const mGrid=el('wvMilestonesGrid');
+  if(mGrid){
+    const stages=(d.native_pc_roadmap&&d.native_pc_roadmap.stages)||[];
+    mGrid.replaceChildren(...stages.map(st=>{
+      const c=document.createElement('div');
+      c.className='pipeline-card';
+      const statusTxt=st.status==='complete'?'Complete':(st.status==='in_progress'?'In progress':'Pending');
+      const h=document.createElement('strong'); h.textContent=`Stage ${st.stage} · ${st.name}`;
+      const v=document.createElement('div'); v.className='pipeline-val'; v.textContent=`${statusTxt} · ${st.progress||''}`;
+      const g=document.createElement('span'); g.className='muted small'; g.textContent=st.guidance||'';
+      c.append(h,v,g);
+      return c;
+    }));
+  }
   const tbody=el('wvTiersBody');
   if(tbody){
     tbody.replaceChildren();

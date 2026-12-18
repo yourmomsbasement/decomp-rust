@@ -1614,6 +1614,42 @@ class DuetMcpService:
                     }
             except (OSError, ValueError):
                 pass
+        # Live milestone telemetry for Stage A -> B -> C Native PC Architecture
+        plat_dir = self.root / "windows-vulkan-crate" / "src" / "platform"
+        sub_root = self.root / "windows-vulkan-crate" / "src" / "subsystems"
+        mem_rs = (plat_dir / "memory.rs").read_text(encoding="utf-8", errors="replace") if (plat_dir / "memory.rs").is_file() else ""
+        vgfx_rs = (plat_dir / "vulkan_gfx.rs").read_text(encoding="utf-8", errors="replace") if (plat_dir / "vulkan_gfx.rs").is_file() else ""
+        platform_ready = ("GpuResourceRegistry" in mem_rs and "DynamicUploadRing" in mem_rs and "StagingUploader" in vgfx_rs and "NativeRenderTarget" in vgfx_rs)
+
+        def _sub_text(sname: str) -> str:
+            d = sub_root / sname
+            if not d.is_dir():
+                return ""
+            return "\n".join(p.read_text(encoding="utf-8", errors="replace") for p in d.glob("*.rs"))
+
+        fio_txt = _sub_text("file_io")
+        vr_txt = _sub_text("vulkan_renderer")
+        ma_txt = _sub_text("memory_alloc")
+        all_sub_txt = "\n".join(_sub_text(r["subsystem"]) for r in rows)
+
+        b_file_io = any(tok in fio_txt for tok in ("StagingUploader", "GpuBufferHandle", "GpuImageHandle"))
+        b_render_targets = any(tok in vr_txt for tok in ("NativeRenderTarget", "GpuImageHandle", "GpuResourceRegistry"))
+        b_dynamic_rings = any(tok in (vr_txt + "\n" + ma_txt) for tok in ("DynamicUploadRing", "GpuMemoryHeap"))
+        b_done = int(b_file_io) + int(b_render_targets) + int(b_dynamic_rings)
+
+        done_tiers = sum(1 for r in rows if r.get("status") == "complete")
+        total_tiers = len(rows) or 8
+        stage_a_status = "complete" if done_tiers >= total_tiers else ("in_progress" if (platform_ready or done_tiers > 0) else "pending")
+        stage_b_status = "complete" if b_done == 3 else ("in_progress" if b_done > 0 else "pending")
+
+        legacy_bridge_refs = len(re.findall(r"\b(?:register_legacy_mapping|resolve_legacy_addr)\b", all_sub_txt))
+        sce_gnm_refs = len(re.findall(r"\bsceGnm[A-Za-z0-9_]+\b", all_sub_txt))
+        stage_c_status = (
+            "complete"
+            if (stage_a_status == "complete" and stage_b_status == "complete" and legacy_bridge_refs == 0 and sce_gnm_refs == 0)
+            else ("in_progress" if stage_b_status == "complete" else "pending")
+        )
+
         return {
             "ok": True,
             "subsystems": rows,
@@ -1636,17 +1672,24 @@ class DuetMcpService:
                 "stages": [
                     {
                         "stage": "A",
-                        "name": "Native Handle Layer + Working Baseline (Active Now)",
+                        "name": "Native Handle Layer + 8-Tier Baseline",
+                        "status": stage_a_status,
+                        "progress": f"{done_tiers}/{total_tiers} tiers · platform APIs {'ready' if platform_ready else 'missing'}",
                         "guidance": "Implement Tiers 3-8 natively using platform::memory::GpuResourceRegistry, DynamicUploadRing, and platform::vulkan_gfx::StagingUploader. Use register_legacy_mapping/resolve_legacy_addr ONLY at legacy extern \"sysv64\" boundaries.",
                     },
                     {
                         "stage": "B",
-                        "name": "Replace Raw GPU Pointers in the 3 Engine Layers",
+                        "name": "Replace Raw GPU Pointers in 3 Engine Layers",
+                        "status": stage_b_status,
+                        "progress": f"{b_done}/3 layers migrated (file_io={'yes' if b_file_io else 'no'}, render_targets={'yes' if b_render_targets else 'no'}, dynamic_rings={'yes' if b_dynamic_rings else 'no'})",
+                        "layers": {"file_io": b_file_io, "render_targets": b_render_targets, "dynamic_rings": b_dynamic_rings},
                         "guidance": "Refactor (1) file_io asset loaders to upload via StagingUploader and store GpuBufferHandle/GpuImageHandle, (2) vulkan_renderer render targets to NativeRenderTarget + VkFormat (zero PS4 tile modes), and (3) per-frame dynamic buffers to DynamicUploadRing.",
                     },
                     {
                         "stage": "C",
-                        "name": "Delete PS4 Shims",
+                        "name": "Delete PS4 Shims & Unified-Memory Bridge",
+                        "status": stage_c_status,
+                        "progress": f"{legacy_bridge_refs} legacy bridge refs · {sce_gnm_refs} sceGnm* refs remaining",
                         "guidance": "Remove sceGnm*, PM4 packet builders, Onion/Garlic pools, legacy_addr_map, and extern \"sysv64\" wrappers once Stage B is complete.",
                     },
                 ],
