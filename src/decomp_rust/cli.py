@@ -191,6 +191,9 @@ def fixture_runner(spec):
     if spec.get("kind")=="scalar_calls":
         from . import scalar_fixture
         return scalar_fixture
+    if spec.get("kind")=="c_donor_diff":
+        from . import c_donor_diff
+        return c_donor_diff
     return {"direct_calls":call_fixture, "internal_calls":internal_fixture}.get(spec.get("kind"), authored)
 
 
@@ -448,6 +451,13 @@ class Project:
         spec=self.custom(function)
         if spec.get("kind")=="large_simd":
             return dict(address=int(function[5:],16),size=spec["size"],abi=spec["abi"],expected=spec["expected"])
+        if spec.get("kind")=="c_donor_diff":
+            return dict(
+                address=int(spec.get("address", int(function[5:], 16))),
+                size=int(spec["size"]),
+                abi=str(spec.get("abi", f"extern \"C\" fn {function}()")),
+                expected=str(spec.get("expected", "c_donor_diff passed")),
+            )
         if spec.get("kind")=="generated":
             addr=spec["address"] if "address" in spec else int(function[5:],16)
             return dict(address=addr,size=spec["size"],abi=json.dumps(spec["routines"]),
@@ -1147,6 +1157,8 @@ def main():
         hunt_scheduler.register_cli(subs)
         addr_trace.register_cli(subs)
         local_mcp.register_cli(subs)
+        from . import c_donor_diff
+        c_donor_diff.register_cli(subs)
     except ImportError:
         pass
     a = parser.parse_args()
@@ -1401,6 +1413,18 @@ def main():
             elif a.action == "addr-trace":
                 from . import addr_trace
                 result = addr_trace.cli_run(p, a)
+            elif a.action == "c-donor-diff":
+                from . import c_donor_diff
+                if a.audit:
+                    result = c_donor_diff.audit_unverified_c_donors(p)
+                elif a.clear_noops:
+                    result = c_donor_diff.batch_clear_pure_noops(p)
+                elif a.register_leaves:
+                    result = c_donor_diff.register_compile_ready_leaves(p)
+                elif a.function and a.rust:
+                    result = c_donor_diff.diff_rust_vs_c_donor(p, a.function, a.rust.read_text(), count=a.cases)
+                else:
+                    raise ValueError("Specify --audit, --clear-noops, --register-leaves, or --function + --rust")
             elif a.action == "cegar-kb-bootstrap":
                 from . import cegar_kb
                 result = cegar_kb.bootstrap_from_fixtures(p.root)

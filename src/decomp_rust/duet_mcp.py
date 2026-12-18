@@ -661,6 +661,13 @@ class DuetMcpService:
                 out["donors"] = donors
         except Exception:
             pass
+        try:
+            fspec = project.custom(fn)
+            if fspec.get("kind") == "c_donor_diff":
+                out["verification_engine"] = "c_donor_diff_native_hw"
+                out["c_donor_diff_mode"] = fspec.get("mode", "leaf_diff")
+        except Exception:
+            pass
         sym_meta = readability_polish.load_symbol_names(self.root).get(fn)
         if sym_meta:
             out["symbol_name"] = sym_meta
