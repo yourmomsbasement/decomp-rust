@@ -871,18 +871,26 @@ def audit_sentinel_5a_returns(project) -> dict[str, Any]:
             cr_gp = int(info.get("cr_gp", 0))
             cr_xmm = int(info.get("cr_xmm", 0))
             ret_k = info.get("ret", "unknown")
-            callees = info.get("callees") or {}
-            # Void functions with stack-canary epilogues (`call __stack_chk_fail` = func_00984360)
-            # legitimately leave __stack_chk_guard (0x5a5a5a5a5a5a5a5a in replay) in rax on return.
-            if "func_00984360" in callees:
-                benign_stack_canary.append(fn)
-            elif cr_gp > 0:
-                critical.append({
-                    "function": fn,
-                    "cr_gp": cr_gp,
-                    "callers": int(info.get("callers", 0)),
-                    "ret": ret_k,
-                })
+            if cr_gp > 0:
+                # Void functions with stack-canary epilogues (`call 0x984360` = __stack_chk_fail)
+                # legitimately leave __stack_chk_guard (0x5a5a5a5a5a5a5a5a in replay) in rax on return.
+                is_canary = False
+                try:
+                    _img = elf_image.ElfImage.cached(project.data)
+                    _res = _img.inspect(fn)
+                    _insns = _res[-1] if isinstance(_res, tuple) else _res
+                    is_canary = any(i.mnemonic == "call" and i.op_str.strip() == "0x984360" for i in _insns)
+                except Exception:
+                    pass
+                if is_canary:
+                    benign_stack_canary.append(fn)
+                else:
+                    critical.append({
+                        "function": fn,
+                        "cr_gp": cr_gp,
+                        "callers": int(info.get("callers", 0)),
+                        "ret": ret_k,
+                    })
             elif cr_xmm == 0:
                 benign_void.append(fn)
             else:
