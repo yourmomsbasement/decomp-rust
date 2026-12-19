@@ -42,6 +42,7 @@ EXT_ARENA_BASE = rrt.EXT_ARENA_BASE
 EXT_OBJ_STRIDE = rrt.EXT_OBJ_STRIDE
 MAX_OBJECTS = rrt.MAX_OBJECTS
 MAX_SLOTS = rrt.MAX_SLOTS
+MAX_SLOTS_17 = 128
 MAX_ARENA_PAGES = 1024
 TRAMPOLINE_BASE = rrt.TRAMPOLINE_BASE
 TLS_DATA_BASE = rrt.TLS_DATA_BASE
@@ -49,6 +50,7 @@ TLS_DATA_SIZE = rrt.TLS_DATA_SIZE
 INT_BITS = rrt.INT_BITS
 FLOAT_BITS = rrt.FLOAT_BITS
 MAX_ROOT_SIZE = rrt.MAX_ROOT_SIZE
+MAX_ROOT_SIZE_17 = 65536
 require = rrt.require
 negative = rrt.negative
 check_type = rrt.check_type
@@ -277,9 +279,17 @@ def _ensure_arena_page_17(guest, page: int) -> None:
 
 @contextmanager
 def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
-    """Temporarily allow trailing switch jump-table data at `addr_target` without modifying frozen elf_image.py."""
+    """Temporarily allow large (<=64 KiB) functions and inline switch jump-table data at
+    `addr_target` without modifying frozen elf_image.py or general_synth.py."""
     elf = elf_image.ElfImage.cached(image)
     orig_decode = elf.decode_extent
+    orig_gs_slots = getattr(rrt, "MAX_SLOTS", 24)
+    try:
+        from . import general_synth as _gs
+    except ImportError:
+        import general_synth as _gs
+    orig_gs_max_slots = _gs.MAX_SLOTS
+    orig_g15_max_slots = getattr(g15, "MAX_SLOTS", orig_gs_max_slots)
 
     def _patched_decode(addr, frame_size, limit=rrt.MAX_ROOT_SIZE):
         if addr == addr_target:
@@ -287,10 +297,16 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
         return orig_decode(addr, frame_size, limit=limit)
 
     elf.decode_extent = _patched_decode
+    _gs.MAX_SLOTS = max(orig_gs_max_slots, MAX_SLOTS_17)
+    if hasattr(g15, "MAX_SLOTS"):
+        g15.MAX_SLOTS = max(orig_g15_max_slots, MAX_SLOTS_17)
     try:
         yield elf
     finally:
         elf.decode_extent = orig_decode
+        _gs.MAX_SLOTS = orig_gs_max_slots
+        if hasattr(g15, "MAX_SLOTS"):
+            g15.MAX_SLOTS = orig_g15_max_slots
 
 
 class Gen17Guest(rrt.ReplayGuest):
@@ -411,18 +427,79 @@ def trim_trailing_jumptable_size(image, name: str, size: int | None = None) -> t
 
 
 def _decode_lenient_ops(elf, addr: int, code_sz: int):
+    if code_sz <= 0 or code_sz > MAX_ROOT_SIZE_17:
+        raise ValueError(f"Function size {code_sz} outside Gen-17 limit {MAX_ROOT_SIZE_17}")
     code = elf.read(addr, code_sz)
     if code is None or len(code) != code_sz:
         raise ValueError(f"Unmapped code at {addr:#x}")
     decoder = Cs(CS_ARCH_X86, CS_MODE_64)
     decoder.detail = True
-    ops = list(decoder.disasm(code, addr))
-    while ops and ops[-1].mnemonic in ("nop", "int3"):
+    end_addr = addr + code_sz
+
+    # Seed CFG worklist with function entry; if linear decode stops early at an embedded
+    # mid-function switch/data table, follow intra-function branch targets to recover all
+    # code blocks across `[addr, addr + code_sz)` without misclassifying branches as external.
+    ops_by_pc: dict[int, object] = {}
+    visited_starts: set[int] = set()
+    worklist: list[int] = [addr]
+
+    while worklist:
+        start = worklist.pop()
+        if start in visited_starts or not (addr <= start < end_addr):
+            continue
+        visited_starts.add(start)
+        off = start - addr
+        for op in decoder.disasm(code[off:], start):
+            if op.address in ops_by_pc:
+                break
+            ops_by_pc[op.address] = op
+            mn = op.mnemonic.lower()
+            if mn.startswith("j") and op.operands and op.operands[0].type == 2:  # X86_OP_IMM
+                tgt = int(op.operands[0].imm)
+                if addr <= tgt < end_addr and tgt not in ops_by_pc and tgt not in visited_starts:
+                    worklist.append(tgt)
+            if mn in ("ret", "retn", "jmp", "ud2", "int3"):
+                # Also allow linear fallthrough past a jump/ret if it's followed by another basic block
+                nxt = op.address + op.size
+                if nxt < end_addr and nxt not in ops_by_pc and nxt not in visited_starts:
+                    # Only queue fallthrough if it isn't obviously trailing zero padding
+                    if code[nxt - addr : nxt - addr + 4] not in (b"\x00\x00\x00\x00", b"\xcc\xcc\xcc\xcc"):
+                        worklist.append(nxt)
+                break
+
+    ops = [ops_by_pc[pc] for pc in sorted(ops_by_pc)]
+    while ops and ops[-1].mnemonic.lower() not in ("ret", "retn", "jmp", "ud2", "call"):
         ops.pop()
     if not ops:
         raise ValueError(f"Empty decode at {addr:#x}")
     extent = ops[-1].address + ops[-1].size - addr
     return extent, code[:extent], ops
+
+
+def resolve_full_symbol_size(image, name: str, size: int | None = None) -> int | None:
+    """Resolve full ELF symbol size up to MAX_ROOT_SIZE_17 (64 KiB)."""
+    img = ubin.load_binary(image)
+    elf = getattr(img, "elf", img)
+    if name.startswith("func_") and len(name) == 13:
+        addr = int(name[5:], 16)
+        full_sz = size or (elf.functions().get(addr, (0,))[0])
+    else:
+        sym = elf.resolve_symbol(name)
+        if not sym:
+            return None
+        full_sz = size or sym[1]
+    if not full_sz or full_sz > MAX_ROOT_SIZE_17:
+        return None
+    return int(full_sz)
+
+
+def plan_gen17_extended(image, name: str, full_sz: int, *, force_mock=()):
+    """Plan a Gen-17 function supporting <=64 KiB size, mid-function inline jump tables,
+    and up to 64 mocked callee slots without modifying frozen modules."""
+    elf = elf_image.ElfImage.cached(image)
+    addr_target, _, _ = elf.resolve_symbol(name)
+    with _lenient_decode_ctx(image, addr_target, full_sz):
+        return g15.plan(image, name, full_sz, force_mock=force_mock)
 
 
 def plan_with_jumptable(image, name: str, full_sz: int, code_sz: int, *, force_mock=()):

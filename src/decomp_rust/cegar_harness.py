@@ -20,6 +20,7 @@ Upgrades (zero revision drift):
 from __future__ import annotations
 
 import random
+import re
 import threading
 import time
 
@@ -349,9 +350,57 @@ class CegarDemandPager(g15.DemandPager15):
                 return out, list(ref.trace_log)
             except ValueError as vexc:
                 vmsg = str(vexc)
+                if vmsg.startswith(("Unaligned vector", "Unaligned 256-bit")):
+                    # Auto-repair unaligned SIMD pointer/offset (vmovaps / movaps / vmovdqa)
+                    align = 32 if ("256-bit" in vmsg or "ymm" in vmsg.lower()) else 16
+                    m_ua = re.search(r"at 0x([0-9a-fA-F]+)", vmsg)
+                    repaired_align = False
+                    if m_ua:
+                        faddr = int(m_ua.group(1), 16)
+                        mis = faddr & (align - 1)
+                        # 1. Check recently loaded 64-bit pointers that feed faddr
+                        for laddr, lval in reversed(ref.recent_loads8[-16:]):
+                            if lval >= 0x10000 and 0 <= faddr - lval < 0x1000 and (lval & (align - 1)) != 0 and self._writable(laddr, 8):
+                                aligned_v = (lval + align - 1) & ~(align - 1)
+                                key = ("uaptr", laddr, aligned_v)
+                                if key not in tried_loop_fixes:
+                                    tried_loop_fixes.add(key)
+                                    case["writes"] = [w for w in case.get("writes", []) if w[0] != laddr]
+                                    case["writes"].append([laddr, 8, aligned_v])
+                                    repaired_align = True
+                                    break
+                        # 2. Check scalar/pointer arguments in case["args"]
+                        if not repaired_align and isinstance(case.get("args"), list):
+                            for ai, av in enumerate(case["args"]):
+                                if isinstance(av, int) and av > 0 and (av & (align - 1)) == mis:
+                                    aligned_a = av & ~(align - 1)
+                                    key = ("uaarg", ai, aligned_a)
+                                    if key not in tried_loop_fixes:
+                                        tried_loop_fixes.add(key)
+                                        case["args"][ai] = aligned_a
+                                        repaired_align = True
+                                        break
+                        # 3. Check if a recent mocked return fed an unaligned address
+                        if not repaired_align and ref.recorded_calls:
+                            for _, call_sl, _ in reversed(ref.recorded_calls[-4:]):
+                                sk = str(call_sl)
+                                cur_ret = case.get("tramp_rets", {}).get(sk, 0)
+                                cur_v = cur_ret[-1] if isinstance(cur_ret, list) and cur_ret else (cur_ret if isinstance(cur_ret, int) else 0)
+                                if cur_v >= 0x10000 and 0 <= faddr - cur_v < 0x1000 and (cur_v & (align - 1)) != 0:
+                                    aligned_r = (cur_v + align - 1) & ~(align - 1)
+                                    key = ("uaret", sk, aligned_r)
+                                    if key not in tried_loop_fixes:
+                                        tried_loop_fixes.add(key)
+                                        case.setdefault("tramp_rets", {})[sk] = aligned_r
+                                        repaired_align = True
+                                        break
+                    if repaired_align:
+                        continue
+                    self.last_vex_error = vmsg[:80]
+                    return None, []
                 if any(
                     vmsg.startswith(pfx)
-                    for pfx in ("Unsupported VEX", "Unsupported YMM", "AVX-512", "Segmented vector", "Unaligned vector", "Unaligned 256-bit")
+                    for pfx in ("Unsupported VEX", "Unsupported YMM", "AVX-512", "Segmented vector")
                 ):
                     self.last_vex_error = vmsg[:80]
                     return None, []
@@ -1007,22 +1056,42 @@ def plan(image, name, size=None, *, force_mock=()):
                 raise
             spec = g15.plan(image, name, size, force_mock=callees)
         except ValueError as exc:
-            if "incomplete instruction decode" not in str(exc).lower():
+            emsg = str(exc).lower()
+            is_ext_eligible = (
+                "incomplete instruction decode" in emsg
+                or "outside limit" in emsg
+                or "too many mocked callees" in emsg
+                or "external conditional branch" in emsg
+            )
+            if not is_ext_eligible:
                 raise
-            trimmed = gen17_runner.trim_trailing_jumptable_size(image, name, size)
-            if not trimmed:
+            # Try Gen-17 extended planner first (handles <=64 KiB, mid-function inline jump tables, <=128 mock slots)
+            full_ext = gen17_runner.resolve_full_symbol_size(image, name, size)
+            if full_ext is not None:
+                full_sym_size = full_ext
+                trimmed_code_size = full_ext
+                needs_gen17 = True
+                try:
+                    spec = gen17_runner.plan_gen17_extended(image, name, full_ext, force_mock=force_mock)
+                except (KeyError, ValueError):
+                    if not force_mock:
+                        callees = _extract_direct_call_names(image, name, full_ext)
+                        if callees:
+                            spec = gen17_runner.plan_gen17_extended(image, name, full_ext, force_mock=callees)
+                        else:
+                            trimmed = gen17_runner.trim_trailing_jumptable_size(image, name, size)
+                            if not trimmed:
+                                raise
+                            full_sym_size, trimmed_code_size = trimmed
+                            spec = gen17_runner.plan_with_jumptable(image, name, full_sym_size, trimmed_code_size, force_mock=force_mock)
+                    else:
+                        trimmed = gen17_runner.trim_trailing_jumptable_size(image, name, size)
+                        if not trimmed:
+                            raise
+                        full_sym_size, trimmed_code_size = trimmed
+                        spec = gen17_runner.plan_with_jumptable(image, name, full_sym_size, trimmed_code_size, force_mock=force_mock)
+            else:
                 raise
-            full_sym_size, trimmed_code_size = trimmed
-            needs_gen17 = True
-            try:
-                spec = gen17_runner.plan_with_jumptable(image, name, full_sym_size, trimmed_code_size, force_mock=force_mock)
-            except KeyError:
-                if force_mock:
-                    raise
-                callees = _extract_direct_call_names(image, name, trimmed_code_size)
-                if not callees:
-                    raise
-                spec = gen17_runner.plan_with_jumptable(image, name, full_sym_size, trimmed_code_size, force_mock=callees)
     # Sanitize malformed static ABI returns (e.g. int 0 -> "void", scratch xmm0 -> "u32"/"void")
     for rname, rinfo in spec.get("routines", {}).items():
         if isinstance(rinfo, dict):
@@ -2652,22 +2721,43 @@ def discover_cegar(image, spec, required, edges, cmov_wanted, root_ops):
     # 7. Populate exact `mock_out_writes` for any uninitialized stack out-parameter buffers
     #    passed to mocked callees and subsequently read by retail (prevents retail-vs-Rust
     #    stack-layout poison divergence on scalar/SIMD out-params that don't fault Unicorn).
-    _populate_uninit_stack_out_params(ref, selected)
+    _populate_uninit_stack_out_params(ref, selected, op_by_pc)
     # Feed newly proven mock-callee profiles back into the Layer-1 Callee KB ($0 tokens)
     cegar_kb.record_success(spec, slots, selected)
     return selected, slots, rel_fields
 
 
-def _populate_uninit_stack_out_params(ref, selected: list[dict]) -> None:
+def _populate_uninit_stack_out_params(ref, selected: list[dict], op_by_pc: dict | None = None) -> None:
     """Detect stack out-parameter buffers passed to mocked callees that retail reads
     without prior initialization, and attach deterministic `mock_out_writes` so retail
     and Rust observe identical bytes independent of stack frame layout."""
-    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+    from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
     stk_lo = gs.rt.STACK_BASE
     stk_hi = stk_lo + 65536
     # Deterministic float-safe (1.0f32 pair) & non-zero integer pattern
     _FLOAT_SAFE_64 = 0x3F8000003F800000
+    ops_map = dict(op_by_pc or getattr(ref, '_op_by_pc', None) or {})
+    cs_dis = None
+
+    def _lookup_op(pc: int):
+        nonlocal cs_dis
+        if pc in ops_map:
+            return ops_map[pc]
+        if 0x4000 <= pc < 0x20000000:
+            try:
+                raw_b = ref.elf.read(pc, 15)
+                if raw_b:
+                    if cs_dis is None:
+                        from capstone import Cs, CS_ARCH_X86, CS_MODE_64
+                        cs_dis = Cs(CS_ARCH_X86, CS_MODE_64)
+                    for dec in cs_dis.disasm(raw_b, pc, count=1):
+                        ops_map[pc] = dec
+                        return dec
+            except Exception:
+                pass
+        ops_map[pc] = None
+        return None
 
     for idx, case in enumerate(selected):
         for _pass in range(2):
@@ -2684,22 +2774,42 @@ def _populate_uninit_stack_out_params(ref, selected: list[dict]) -> None:
                     if any(b not in written for b in range(addr, min(addr + size, stk_hi))):
                         uninit_reads.append((len(ref.trace_log), addr, size))
 
+            def _on_code(uc, address, _size, _ud):
+                op = _lookup_op(address)
+                if op is None:
+                    return
+                mn = op.mnemonic.lower()
+                if not mn.startswith('v') or mn in ('vzeroall', 'vzeroupper') or mn.startswith('vprefetch'):
+                    return
+                os_s = op.op_str or ''
+                if '[' not in os_s:
+                    return
+                ea, _, width = _eval_mem_operand(uc, op)
+                if ea is None or width <= 0 or not (stk_lo <= ea < stk_hi):
+                    return
+                dst = os_s.split(',', 1)[0].strip()
+                is_store = (',' in os_s and '[' in dst) or mn == 'vstmxcsr'
+                end_ea = min(ea + width, stk_hi)
+                if is_store:
+                    for b in range(ea, end_ea):
+                        written.add(b)
+                elif any(b not in written for b in range(ea, end_ea)):
+                    uninit_reads.append((len(ref.trace_log), ea, width))
+
             h_w = ref.vm.hook_add(UC_HOOK_MEM_WRITE, _on_write, begin=stk_lo, end=stk_hi - 1)
             h_r = ref.vm.hook_add(UC_HOOK_MEM_READ, _on_read, begin=stk_lo, end=stk_hi - 1)
+            h_c = ref.vm.hook_add(UC_HOOK_CODE, _on_code)
             try:
                 ref.play(case, poison=31, observe=False)
                 calls_snap = list(ref.recorded_calls)
             except (UcError, ValueError):
                 break
             finally:
-                try:
-                    ref.vm.hook_del(h_w)
-                except Exception:
-                    pass
-                try:
-                    ref.vm.hook_del(h_r)
-                except Exception:
-                    pass
+                for h in (h_c, h_w, h_r):
+                    try:
+                        ref.vm.hook_del(h)
+                    except Exception:
+                        pass
 
             if not uninit_reads or not calls_snap:
                 break
