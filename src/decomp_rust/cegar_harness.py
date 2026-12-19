@@ -1871,6 +1871,54 @@ def _seek_observable_effect(
             if len(tr_ok) > len(selected_traces[0]):
                 base_src = cand_ok
 
+    # Stage A0b: Pointer-aliasing (`args[j] == args[i]`) & needle-in-memory probes!
+    # Unlocks pointer-identity / linked-list containment (`if (node == target) return 1`)
+    # and linear/array search (`if (arr[i] == needle) return ...`) functions that return 0 on random distinct pointers.
+    ptr_like = [
+        j for j, t in enumerate(gp_types)
+        if t in ("ptr", "u64") and j < len(base_src.get("args", []))
+    ]
+    if len(ptr_like) >= 2 and time.monotonic() < deadline:
+        alias_idx = 0
+        for ii in range(len(ptr_like)):
+            for jj in range(ii + 1, len(ptr_like)):
+                if time.monotonic() >= deadline or alias_idx >= 6:
+                    break
+                i, j = ptr_like[ii], ptr_like[jj]
+                ai_val = base_src["args"][i]
+                if not rrt.is_arena_addr(ai_val):
+                    ai_val = fresh_ptr or pager._alloc_fresh() or 0
+                if not ai_val:
+                    continue
+                alias_idx += 1
+                cand_al = ufuzz._clone_case(base_src, seed=17991 + alias_idx)
+                cand_al["args"][i] = ai_val
+                cand_al["args"][j] = ai_val
+                cand_ok, o_ok, tr_ok, obs_ok = _play_repair_smart(
+                    ref, pager, slots, cand_al, gp_types, op_by_pc, required, edges, cmov_wanted
+                )
+                if cand_ok is not None and _accept(cand_ok, o_ok, tr_ok, obs_ok):
+                    return True
+        # Needle-in-memory probe: write args[j] into recently loaded writable 8-byte slots
+        if ref.recent_loads8 and time.monotonic() < deadline:
+            needle = base_src["args"][ptr_like[1]]
+            if needle:
+                cand_nd = ufuzz._clone_case(base_src, seed=17998)
+                patched_nd = 0
+                for laddr, _ in reversed(ref.recent_loads8[-12:]):
+                    if pager._writable(laddr, 8) and laddr not in pager.slot_by_addr:
+                        cand_nd["writes"] = [w for w in cand_nd.get("writes", []) if w[0] != laddr]
+                        cand_nd["writes"].append([laddr, 8, needle])
+                        patched_nd += 1
+                        if patched_nd >= 3:
+                            break
+                if patched_nd:
+                    cand_ok, o_ok, tr_ok, obs_ok = _play_repair_smart(
+                        ref, pager, slots, cand_nd, gp_types, op_by_pc, required, edges, cmov_wanted
+                    )
+                    if cand_ok is not None and _accept(cand_ok, o_ok, tr_ok, obs_ok):
+                        return True
+
     # Stage A: Fast non-zero global_mode / zero_bg=False / diverse arg, float & tramp_ret sweep
     probes = [
         (False, 1, 0, 1, 0x3F800000),
@@ -2949,6 +2997,9 @@ def synthesize(image, name, size=None):
                 "Oversize memset" in msg or "Unsupported VEX" in msg
             ):
                 sp17 = dict(sp, generation=17)
+                return _enrich_with_abi_oracle(name, gen17_runner.execute(image, sp17))
+            if "Instruction bound" in msg and not sp.get("step_limit"):
+                sp17 = dict(sp, generation=17, step_limit=400_000)
                 return _enrich_with_abi_oracle(name, gen17_runner.execute(image, sp17))
             raise
 

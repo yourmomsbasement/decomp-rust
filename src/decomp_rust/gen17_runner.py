@@ -51,6 +51,7 @@ INT_BITS = rrt.INT_BITS
 FLOAT_BITS = rrt.FLOAT_BITS
 MAX_ROOT_SIZE = rrt.MAX_ROOT_SIZE
 MAX_ROOT_SIZE_17 = 65536
+MAX_STEPS_17 = 400_000
 require = rrt.require
 negative = rrt.negative
 check_type = rrt.check_type
@@ -309,6 +310,52 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
             g15.MAX_SLOTS = orig_g15_max_slots
 
 
+def _run_entry_17(guest, entry, args=(), limit=8192, seed=0, stack_seed=None, invert_stack=False):
+    """Gen-17 `_run_entry` supporting high step limits (up to 1,000,000 insns / 3s) for fixed
+    large loops (e.g. 65,536-entry hash table scans) without editing frozen general_synth.py."""
+    import random
+    import struct
+    step_cap = int(guest.spec.get("step_limit") or 0)
+    if step_cap <= 100000:
+        return super(type(guest), guest)._run_entry(
+            entry, args=args, limit=limit, seed=seed, stack_seed=stack_seed, invert_stack=invert_stack
+        )
+    eff_limit = max(int(limit), min(step_cap, MAX_STEPS_17))
+    rt = rrt.rt
+    rrt.require(len(args) <= 6 + rrt.gs.MAX_STACK_ARGS and 1 <= eff_limit <= MAX_STEPS_17, "Unsupported entry contract")
+    vm = guest.vm
+    guest.events.clear()
+    guest.visited.clear()
+    rng = random.Random(seed)
+    s_rng = random.Random(seed if stack_seed is None else stack_seed)
+    s_bytes = s_rng.randbytes(65536)
+    if invert_stack:
+        s_bytes = bytes(b ^ 0xFF for b in s_bytes)
+    vm.mem_write(rt.STACK_BASE, s_bytes)
+    if len(args) <= 6:
+        sp = rt.STACK_BASE + 65536 - 8
+    else:
+        extra = len(args) - 6
+        sp = ((rt.STACK_BASE + 65536 - 8 - 8 * extra) & ~15) - 8
+        for k, v in enumerate(args[6:]):
+            vm.mem_write(sp + 8 + 8 * k, struct.pack("<Q", v & ((1 << 64) - 1)))
+    vm.mem_write(sp, struct.pack("<Q", rt.END_PC))
+    vm.reg_write(X.UC_X86_REG_RSP, sp)
+    for r in rt.GP + rt.SAVED + (X.UC_X86_REG_RAX,):
+        vm.reg_write(r, rng.getrandbits(64))
+    for r, v in zip(rt.GP, args[:6]):
+        vm.reg_write(r, v)
+    saved = [vm.reg_read(r) for r in rt.SAVED]
+    vm.emu_start(entry, rt.END_PC, count=eff_limit, timeout=800_000)
+    if (
+        vm.reg_read(X.UC_X86_REG_RIP) != rt.END_PC
+        or vm.reg_read(X.UC_X86_REG_RSP) != sp + 8
+        or saved != [vm.reg_read(r) for r in rt.SAVED]
+    ):
+        raise ValueError("Instruction bound or ABI exit mismatch")
+    return vm.reg_read(X.UC_X86_REG_RAX)
+
+
 class Gen17Guest(rrt.ReplayGuest):
     """Gen-17 deterministic guest with Gen17VexEmulator + 1 MiB memset + 1024 arena pages."""
 
@@ -324,6 +371,9 @@ class Gen17Guest(rrt.ReplayGuest):
 
     def ensure_arena_page(self, page):
         _ensure_arena_page_17(self, page)
+
+    def _run_entry(self, entry, args=(), limit=8192, seed=0, stack_seed=None, invert_stack=False):
+        return _run_entry_17(self, entry, args=args, limit=limit, seed=seed, stack_seed=stack_seed, invert_stack=invert_stack)
 
     def _on_intrinsic(self, guest, addr):
         kind = self.intrinsic_addrs.get(addr)
@@ -359,6 +409,9 @@ class Gen17DiscoveryGuest(g15.Guest15):
 
     def ensure_arena_page(self, page):
         _ensure_arena_page_17(self, page)
+
+    def _run_entry(self, entry, args=(), limit=8192, seed=0, stack_seed=None, invert_stack=False):
+        return _run_entry_17(self, entry, args=args, limit=limit, seed=seed, stack_seed=stack_seed, invert_stack=invert_stack)
 
     def _on_intrinsic(self, guest, addr):
         kind = self.intrinsic_addrs.get(addr)
