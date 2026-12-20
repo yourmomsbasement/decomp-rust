@@ -1018,7 +1018,7 @@ def patch_ps4_hybrid_elf(
     payload_vaddr_min = int(verified_meta.get("payload_vaddr") or 0x8000000)
     # Guard: verify ZERO retail globals (D_XXXXXXXX) were shadowed into Rust payload .data/.bss (>= payload_vaddr_min)!
     try:
-        nm_proc = subprocess.run(["nm", str(payload_elf)], capture_output=True, text=True, timeout=30)
+        nm_proc = subprocess.run(["nm", str(payload_elf_path)], capture_output=True, text=True, timeout=30)
         if nm_proc.returncode == 0:
             shadowed = []
             for line in nm_proc.stdout.splitlines():
