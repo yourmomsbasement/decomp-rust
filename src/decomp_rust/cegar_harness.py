@@ -2818,8 +2818,8 @@ def _populate_uninit_stack_out_params(ref, selected: list[dict], op_by_pc: dict 
                         written.add(b)
 
             def _on_read(_uc, _acc, addr, size, _val, _ud):
-                if stk_lo <= addr < stk_hi and size > 0:
-                    if any(b not in written for b in range(addr, min(addr + size, stk_hi))):
+                if stk_lo <= addr < stk_hi - 0x40 and size > 0:
+                    if any(b not in written for b in range(addr, min(addr + size, stk_hi - 0x40))):
                         uninit_reads.append((len(ref.trace_log), addr, size))
 
             def _on_code(uc, address, _size, _ud):
@@ -2848,7 +2848,7 @@ def _populate_uninit_stack_out_params(ref, selected: list[dict], op_by_pc: dict 
             h_r = ref.vm.hook_add(UC_HOOK_MEM_READ, _on_read, begin=stk_lo, end=stk_hi - 1)
             h_c = ref.vm.hook_add(UC_HOOK_CODE, _on_code)
             try:
-                ref.play(case, poison=31, observe=False)
+                ref.play(case, poison=31, observe=True)
                 calls_snap = list(ref.recorded_calls)
             except (UcError, ValueError):
                 break
