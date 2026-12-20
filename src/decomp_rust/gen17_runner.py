@@ -67,6 +67,7 @@ GEN17_VEX_MNEMONICS = frozenset({
     "vpextrb", "vpextrw", "vpextrd", "vpextrq",
     "vlddqu", "vmovntdqa",
     "vldmxcsr", "vstmxcsr",
+    "vcvtph2ps", "vcvtps2ph",
 })
 
 MAX_ARENA_PAGES_17 = 1024
@@ -241,6 +242,63 @@ class Gen17VexEmulator(uvex.UniversalVexEmulator):
         if m == "vldmxcsr" and len(ops) == 1 and ops[0].type == 3:
             addr = self.mem_addr(vm, op, ops[0])
             self.mxcsr = int.from_bytes(vm.mem_read(addr, 4), "little") & _M32
+            vm.reg_write(X.UC_X86_REG_RIP, next_pc)
+            return True
+
+        # --- F16C half-float conversions (`vcvtph2ps`, `vcvtps2ph`, 128-bit & 256-bit) ---
+        if m == "vcvtph2ps" and len(ops) == 2:
+            import struct
+            _, w = self._vec_reg(op, ops[0])
+            n_lanes = 8 if w == 256 else 4
+            src_bytes = n_lanes * 2
+            if ops[1].type == 3:
+                raw = bytes(vm.mem_read(self.mem_addr(vm, op, ops[1]), src_bytes))
+            else:
+                sval = self._read_vec_any(vm, op, ops[1], 128)
+                raw = sval.to_bytes(16, "little")[:src_bytes]
+            out_u32 = []
+            for h in struct.unpack(f"<{n_lanes}H", raw):
+                exp = (h >> 10) & 0x1F
+                mant = h & 0x3FF
+                if exp == 0x1F and mant != 0:
+                    # Preserve NaN sign + payload, quiet bit set (matches x86-64 F16C)
+                    out_u32.append(((h & 0x8000) << 16) | 0x7FC00000 | (mant << 13))
+                else:
+                    fval = struct.unpack("<e", struct.pack("<H", h))[0]
+                    out_u32.append(struct.unpack("<I", struct.pack("<f", fval))[0])
+            self._write_vec_any(vm, op, ops[0], _join_lanes(out_u32, 32), w)
+            vm.reg_write(X.UC_X86_REG_RIP, next_pc)
+            return True
+
+        if m == "vcvtps2ph" and len(ops) == 3:
+            import math
+            import struct
+            _, w = self._vec_reg(op, ops[1])
+            n_lanes = 8 if w == 256 else 4
+            sval = self._read_vec_any(vm, op, ops[1], w)
+            raw = sval.to_bytes(w // 8, "little")
+            out_u16 = []
+            for u in struct.unpack(f"<{n_lanes}I", raw):
+                sign = (u >> 16) & 0x8000
+                exp = (u >> 23) & 0xFF
+                mant = u & 0x7FFFFF
+                if exp == 0xFF and mant != 0:
+                    out_u16.append(sign | 0x7E00 | ((mant >> 13) & 0x3FF))
+                else:
+                    fval = struct.unpack("<f", struct.pack("<I", u))[0]
+                    if math.isinf(fval):
+                        out_u16.append(sign | 0x7C00)
+                    else:
+                        try:
+                            h_bits = struct.unpack("<H", struct.pack("<e", fval))[0]
+                            out_u16.append(h_bits)
+                        except OverflowError:
+                            out_u16.append(sign | 0x7C00)
+            packed = struct.pack(f"<{n_lanes}H", *out_u16)
+            if ops[0].type == 3:
+                vm.mem_write(self.mem_addr(vm, op, ops[0]), packed)
+            else:
+                self._write_vec_any(vm, op, ops[0], int.from_bytes(packed.ljust(16, b"\x00"), "little"), 128)
             vm.reg_write(X.UC_X86_REG_RIP, next_pc)
             return True
 
