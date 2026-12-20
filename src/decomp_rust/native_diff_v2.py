@@ -598,6 +598,21 @@ def _seed_state_ex(
     return st
 
 
+_LIB_C = None
+
+
+def _mprotect_rw(addr: int, size: int) -> bool:
+    global _LIB_C
+    try:
+        if _LIB_C is None:
+            _LIB_C = ctypes.CDLL(None)
+            _LIB_C.mprotect.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int]
+            _LIB_C.mprotect.restype = ctypes.c_int
+        return _LIB_C.mprotect(ctypes.c_void_p(addr), size, _PROT_READ | _PROT_WRITE) == 0
+    except Exception:
+        return False
+
+
 def _remap_guest_ptrs_in_blob(raw: bytes, arena_base: int) -> bytes:
     """Deterministically remap PS4/Windows guest heap pointers (0x10_0000_0000..0x1F_FFFF_FFFF)
     inside a captured runtime trace buffer into our demand-paged arena while preserving
@@ -606,12 +621,11 @@ def _remap_guest_ptrs_in_blob(raw: bytes, arena_base: int) -> bytes:
         return raw
     n_q = len(raw) // 8
     buf = bytearray(raw)
-    span = ARENA_SIZE - 0x20000
+    span = ARENA_SIZE - 0x20000  # 4096-aligned so page offsets stay exact!
     changed = False
     for qi in range(n_q):
         q = struct.unpack_from("<Q", buf, qi * 8)[0]
         if 0x10_0000_0000 <= q < 0x20_0000_0000:
-            # Preserve low 24 bits (16 MiB contiguous window) so [begin, end) diffs stay exact!
             mapped = arena_base + ((q - 0x10_0000_0000) % span)
             struct.pack_into("<Q", buf, qi * 8, mapped)
             changed = True
@@ -627,7 +641,7 @@ def _apply_case_setup(
     tls_base: int,
     vtable_ptr: int,
 ) -> None:
-    """Apply deterministic .bss singleton seeding, live-trace arg_bufs/global_patches,
+    """Apply deterministic .bss singleton seeding, live-trace arg_bufs/global_patches/extra_pages,
     branch-immediate patches, and TLS block init."""
     ptr_rich = bool(case.get("ptr_rich", False))
     zero_bg = bool(case.get("zero_bg", False))
@@ -644,6 +658,28 @@ def _apply_case_setup(
                 raw = _remap_guest_ptrs_in_blob(bytes.fromhex(str(hex_val))[:BUF_SIZE], mapper.arena_base)
                 if raw:
                     ctypes.memmove(bufs[idx], raw, len(raw))
+
+    # 0b. Hydrate depth-2 guest-heap pages directly into our demand-paged arena at exact remapped addresses!
+    # Format: extra_pages: {"0x1019cd1000": "<up to 4096 bytes hex>", ...}
+    extra_pages = case.get("extra_pages")
+    if isinstance(extra_pages, dict) and mapper.arena_base:
+        span = ARENA_SIZE - 0x20000
+        for addr_str, hex_val in extra_pages.items():
+            try:
+                g_addr = int(str(addr_str), 0)
+            except (TypeError, ValueError):
+                continue
+            if not hex_val or not (0x10_0000_0000 <= g_addr < 0x20_0000_0000):
+                continue
+            raw = _remap_guest_ptrs_in_blob(bytes.fromhex(str(hex_val))[:4096], mapper.arena_base)
+            if not raw:
+                continue
+            page_va = g_addr & ~4095
+            dst_page = mapper.arena_base + ((page_va - 0x10_0000_0000) % span)
+            dst_off = g_addr & 4095
+            copy_len = min(len(raw), 4096 - dst_off)
+            if copy_len > 0 and _mprotect_rw(dst_page, 4096):
+                ctypes.memmove(dst_page + dst_off, raw, copy_len)
 
     # 1. Seed zeroed .bss singleton pointers with valid arena pointers on ptr_rich cases
     if ptr_rich and mapper.arena_base and bss_globals:

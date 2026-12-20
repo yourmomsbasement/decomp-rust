@@ -131,6 +131,7 @@ class TestNativeDiffV2(unittest.TestCase):
                             "stack_in": [0, 0],
                             "arg_bufs": {"0": "003c0000" * 16},
                             "global_patches": {},
+                            "extra_pages": {"0x1019cd1000": "1122334455667788" * 16},
                         }
                     ],
                 }
