@@ -847,6 +847,7 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
 
     selected: list[dict[str, Any]] = []
     observable_any = False
+    rax_nonzero_any = False
 
     with tempfile.TemporaryDirectory(prefix=f"nv2_synth_{fn_name}_") as tmp:
         mocks_so = Path(tmp) / "mocks.so"
@@ -954,6 +955,8 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
                     (ret_kind == "xmm" and xmm0 != b"\x00" * 16)
                     or (ret_kind != "void" and rax0 != 0)
                 )
+                if ret_kind != "void" and rax0 != 0:
+                    rax_nonzero_any = True
                 if mem_changed or ret_obs or ccnt > 0:
                     observable_any = True
                 selected.append(cand)
@@ -997,6 +1000,8 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
         spec_out["uses_fs_tls"] = True
     if bss_globals:
         spec_out["bss_globals"] = bss_globals
+    if ret_kind == "gp_or_void" and rax_nonzero_any and not (abi_info["gp_ptr_mask"] & 1):
+        spec_out["check_rax"] = True
     return spec_out
 
 
@@ -1152,7 +1157,7 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
                     raise ValueError(
                         f"native_diff_v2 mismatch in calls ({fn_name} case {idx}): ref_hash={hash_a:#x} cand_hash={hash_b:#x}"
                     )
-                if ret_kind == "gp" and st_a.rax_out != st_b.rax_out:
+                if (ret_kind == "gp" or spec.get("check_rax")) and st_a.rax_out != st_b.rax_out:
                     raise ValueError(
                         f"native_diff_v2 mismatch in return ({fn_name} case {idx}): expected {st_a.rax_out:#x}, got {st_b.rax_out:#x}"
                     )
