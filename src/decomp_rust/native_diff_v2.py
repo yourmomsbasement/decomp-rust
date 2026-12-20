@@ -73,7 +73,14 @@ class NativeCallStateEx(ctypes.Structure):
         ("arena_fill_seed", ctypes.c_uint64),
         ("demand_pages_hit", ctypes.c_uint32),
         ("_pad2", ctypes.c_uint32),
+        ("vtable_ptr", ctypes.c_uint64),
+        ("tls_base", ctypes.c_uint64),
     ]
+
+
+TLS_BLOCK_SIZE = 65536
+TLS_OFFSET = 0x8000
+ARENA_PTR_RICH_SEED = 0xFFFFFFFFFFFFFFFF
 
 
 _LIB_EX = None
@@ -328,6 +335,13 @@ def _analyze_retail_function(elf: elf_image.ElfImage, fn_name: str) -> dict[str,
     has_indirect_call = False
     uses_fs_tls = False
     deref_gp_mask = 0
+    rw_globals: set[int] = set()
+    branch_hints: list[dict[str, Any]] = []
+    rw_ranges = [
+        (va, max(f_end, m_end))
+        for va, f_end, m_end, _foff, fl in elf.segments
+        if fl & 2  # PF_W
+    ]
     _GP_REG_NAMES = (
         ("rdi", "edi"),
         ("rsi", "esi"),
@@ -336,12 +350,36 @@ def _analyze_retail_function(elf: elf_image.ElfImage, fn_name: str) -> dict[str,
         ("r8", "r8d"),
         ("r9", "r9d"),
     )
+    _RE_RIP = re.compile(r"\[rip\s*([+-])\s*0x([0-9a-f]+)\]")
+    _RE_MEM_OFF = re.compile(r"(byte|word|dword|qword)\s+ptr\s+\[([a-z0-9]+)(?:\s*\+\s*0x([0-9a-f]+))?\],\s*(-?0x[0-9a-f]+|-?\d+)$")
+    _WIDTH_MAP = {"byte": 1, "word": 2, "dword": 4, "qword": 8}
+    _REG_TO_ARG = {"rdi": 0, "rsi": 1, "rdx": 2, "rcx": 3, "r8": 4, "r9": 5}
 
-    for ins in insns:
+    for ins_idx, ins in enumerate(insns):
         mn = ins.mnemonic.lower()
         os_s = (ins.op_str or "").lower()
         if "fs:[" in os_s or "gs:[" in os_s:
             uses_fs_tls = True
+        m_rip = _RE_RIP.search(os_s)
+        if m_rip:
+            disp = int(m_rip.group(2), 16)
+            g_va = (ins.address + ins.size + disp) if m_rip.group(1) == "+" else (ins.address + ins.size - disp)
+            if any(lo <= g_va < hi for lo, hi in rw_ranges):
+                rw_globals.add(g_va)
+        if ins_idx < 64 and mn in ("cmp", "test") and len(branch_hints) < 16:
+            m_cmp = _RE_MEM_OFF.search(os_s)
+            if m_cmp:
+                w = _WIDTH_MAP[m_cmp.group(1)]
+                base_r = m_cmp.group(2)
+                off = int(m_cmp.group(3), 16) if m_cmp.group(3) else 0
+                imm = int(m_cmp.group(4), 0)
+                if base_r in _REG_TO_ARG and 0 <= off <= BUF_SIZE - w:
+                    branch_hints.append({"target": f"arg{_REG_TO_ARG[base_r]}", "off": off, "w": w, "imm": imm, "mn": mn})
+                elif base_r == "rip" and m_rip:
+                    disp = int(m_rip.group(2), 16)
+                    g_va = (ins.address + ins.size + disp) if m_rip.group(1) == "+" else (ins.address + ins.size - disp)
+                    if any(lo <= g_va < hi for lo, hi in rw_ranges):
+                        branch_hints.append({"target": "global", "va": g_va, "w": w, "imm": imm, "mn": mn})
         if "[" in os_s and mn != "lea":
             bracket_part = os_s[os_s.find("["):os_s.rfind("]") + 1]
             for idx_r, names in enumerate(_GP_REG_NAMES):
@@ -378,6 +416,8 @@ def _analyze_retail_function(elf: elf_image.ElfImage, fn_name: str) -> dict[str,
         "has_indirect_call": has_indirect_call,
         "uses_fs_tls": uses_fs_tls,
         "deref_gp_mask": deref_gp_mask,
+        "rw_globals": sorted(rw_globals)[:32],
+        "branch_hints": branch_hints,
     }
 
 
@@ -495,6 +535,9 @@ def _seed_state_ex(
     gp_ptr_mask: int,
     stack_argc: int,
     arena_base: int,
+    *,
+    vtable_ptr: int = 0,
+    tls_base: int = 0,
 ) -> NativeCallStateEx:
     st = NativeCallStateEx()
     seed = int(case.get("seed", 1))
@@ -536,8 +579,101 @@ def _seed_state_ex(
     st.arena_base = arena_base
     st.arena_size = ARENA_SIZE if arena_base else 0
     ptr_rich = bool(case.get("ptr_rich", False))
-    st.arena_fill_seed = 0 if (zero_bg or ptr_rich) else ((seed ^ 0x5A17C0DE) & 0xFFFFFFFFFFFFFFFF)
+    arena_ptr_rich = bool(case.get("arena_ptr_rich", False))
+    if arena_ptr_rich:
+        st.arena_fill_seed = ARENA_PTR_RICH_SEED
+    elif zero_bg or ptr_rich:
+        st.arena_fill_seed = 0
+    else:
+        st.arena_fill_seed = (seed ^ 0x5A17C0DE) & 0xFFFFFFFFFFFFFFFF
+    st.vtable_ptr = int(vtable_ptr) if (ptr_rich or arena_ptr_rich) else 0
+    st.tls_base = int(tls_base)
     return st
+
+
+def _apply_case_setup(
+    mapper: RetailImageMapper,
+    bufs: list[int],
+    case: dict[str, Any],
+    bss_globals: list[int],
+    tls_buf: int,
+    tls_base: int,
+    vtable_ptr: int,
+) -> None:
+    """Apply deterministic .bss singleton seeding, branch-immediate patches, and TLS block init."""
+    ptr_rich = bool(case.get("ptr_rich", False))
+    zero_bg = bool(case.get("zero_bg", False))
+
+    # 1. Seed zeroed .bss singleton pointers with valid arena pointers on ptr_rich cases
+    if ptr_rich and mapper.arena_base and bss_globals:
+        for gi, g_va in enumerate(bss_globals):
+            g_abs = mapper.base + int(g_va)
+            if any(lo <= g_abs and g_abs + 8 <= lo + sz for lo, sz in mapper.rw_mappings):
+                cur = struct.unpack("<Q", ctypes.string_at(g_abs, 8))[0]
+                if cur == 0:
+                    ptr_val = mapper.arena_base + ((0x400000 + gi * 0x40000) % (ARENA_SIZE - 0x40000))
+                    ctypes.memmove(g_abs, struct.pack("<Q", ptr_val), 8)
+
+    # 2. Apply branch-immediate guided patches to arg buffers or RW globals
+    _PACK_FMT = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}
+    for patch in case.get("branch_patches") or ():
+        w = int(patch.get("w", 4))
+        fmt = _PACK_FMT.get(w)
+        if not fmt:
+            continue
+        mask = (1 << (w * 8)) - 1
+        raw = struct.pack(fmt, int(patch.get("val", 0)) & mask)
+        tgt = str(patch.get("target", ""))
+        if tgt.startswith("arg") and len(tgt) == 4 and tgt[3].isdigit():
+            idx = int(tgt[3])
+            off = int(patch.get("off", 0))
+            if 0 <= idx < len(bufs) and 0 <= off <= BUF_SIZE - w:
+                ctypes.memmove(bufs[idx] + off, raw, w)
+        elif tgt == "global":
+            g_abs = mapper.base + int(patch.get("va", 0))
+            if any(lo <= g_abs and g_abs + w <= lo + sz for lo, sz in mapper.rw_mappings):
+                ctypes.memmove(g_abs, raw, w)
+
+    # 3. Initialize isolated 64 KiB FS-TLS block when needed
+    if tls_buf and tls_base:
+        if ptr_rich and mapper.arena_base:
+            qwords = [
+                mapper.arena_base + ((0x1000000 + q * 0x10000) % (ARENA_SIZE - 0x10000))
+                for q in range(TLS_BLOCK_SIZE // 8)
+            ]
+            data = struct.pack(f"<{len(qwords)}Q", *qwords)
+            ctypes.memmove(tls_buf, data, TLS_BLOCK_SIZE)
+        elif zero_bg:
+            ctypes.memset(tls_buf, 0, TLS_BLOCK_SIZE)
+        else:
+            ctypes.memset(tls_buf, 0, TLS_BLOCK_SIZE)
+        # Standard System V / PS4 ABI: fs:[0] holds self-pointer to TCB
+        ctypes.memmove(tls_base, struct.pack("<Q", tls_base), 8)
+
+
+def _build_guided_cases(branch_hints: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Build targeted candidate cases that satisfy early-exit cmp/test guards."""
+    if not branch_hints:
+        return []
+    guided: list[dict[str, Any]] = []
+    # Try satisfying each hint individually AND all hints together (both matching and non-matching!)
+    all_eq: list[dict[str, Any]] = []
+    all_ne: list[dict[str, Any]] = []
+    for hi, h in enumerate(branch_hints[:8]):
+        imm = int(h["imm"])
+        eq_val = imm if h["mn"] == "cmp" else (imm if imm != 0 else 1)
+        ne_val = (imm + 1) if h["mn"] == "cmp" else 0
+        base_p = {k: h[k] for k in ("target", "off", "va", "w") if k in h}
+        p_eq = dict(base_p, val=eq_val)
+        p_ne = dict(base_p, val=ne_val)
+        all_eq.append(p_eq)
+        all_ne.append(p_ne)
+        guided.append({"seed": 30000 + hi * 2, "zero_bg": False, "ptr_rich": True, "branch_patches": [p_eq]})
+        guided.append({"seed": 30001 + hi * 2, "zero_bg": False, "ptr_rich": False, "branch_patches": [p_ne]})
+    guided.insert(0, {"seed": 30100, "zero_bg": False, "ptr_rich": True, "branch_patches": all_eq})
+    guided.insert(1, {"seed": 30101, "zero_bg": False, "ptr_rich": False, "branch_patches": all_eq})
+    guided.insert(2, {"seed": 30102, "zero_bg": False, "ptr_rich": True, "branch_patches": all_ne})
+    return guided
 
 
 def _extract_globals_from_so(so_path: Path) -> list[str]:
@@ -601,8 +737,9 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
     on host x86-64 silicon and selecting deterministic, non-faulting, observable cases."""
     mapper = RetailImageMapper.cached(project.data)
     analysis = _analyze_retail_function(mapper.elf, fn_name)
-    if analysis["uses_fs_tls"]:
-        raise ValueError(f"native_diff_v2: {fn_name} uses FS/GS TLS segment register")
+    uses_fs_tls = bool(analysis["uses_fs_tls"])
+    bss_globals = list(analysis.get("rw_globals") or [])
+    branch_hints = list(analysis.get("branch_hints") or [])
 
     abi_info = _infer_abi(project, fn_name, analysis)
     callees = analysis["callees"]
@@ -613,6 +750,8 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
     bufs = [lib.native_alloc_rw(BUF_SIZE) for _ in range(6)]
     if any(not b for b in bufs):
         raise OSError("native_alloc_rw failed")
+    tls_buf = int(lib.native_alloc_rw(TLS_BLOCK_SIZE) or 0) if uses_fs_tls else 0
+    tls_base = (tls_buf + TLS_OFFSET) if tls_buf else 0
 
     selected: list[dict[str, Any]] = []
     observable_any = False
@@ -653,13 +792,25 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
             stack_argc = abi_info["stack_argc"]
             ret_kind = abi_info["ret_kind"]
 
-            # Candidate seeds: mix of zero_bg, diverse scalar/float, and pointer-rich demand-arena inputs
+            # Candidate seeds: trace cases -> branch-immediate guided cases -> 3-mode mix
+            # (ptr_rich+zero arena, ptr_rich+deep ptr arena, and scalar/zero_bg)
             candidates: list[dict[str, Any]] = list(trace_cases or [])
-            for i in range(max(num_cases * 2, 48)):
-                if i % 3 == 0:
-                    candidates.append({"seed": 20000 + i, "zero_bg": False, "ptr_rich": True})
+            candidates.extend(_build_guided_cases(branch_hints))
+            for i in range(max(num_cases * 3, 72)):
+                m = i % 3
+                if m == 0:
+                    candidates.append({"seed": 20000 + i, "zero_bg": False, "ptr_rich": True, "arena_ptr_rich": False})
+                elif m == 1:
+                    candidates.append({"seed": 20000 + i, "zero_bg": False, "ptr_rich": True, "arena_ptr_rich": True})
                 else:
-                    candidates.append({"seed": 20000 + i, "zero_bg": (i < 4 or i % 5 == 0), "ptr_rich": False})
+                    candidates.append({"seed": 20000 + i, "zero_bg": (i < 6 or i % 6 == 2), "ptr_rich": False})
+
+            # RW global addresses to check for observability
+            obs_rw_addrs = [
+                mapper.base + int(g_va)
+                for g_va in bss_globals
+                if any(lo <= mapper.base + int(g_va) and mapper.base + int(g_va) + 64 <= lo + sz for lo, sz in mapper.rw_mappings)
+            ]
 
             for cand in candidates:
                 if len(selected) >= num_cases:
@@ -670,22 +821,26 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
 
                 # Run twice to prove 100% determinism
                 snaps_before = []
+                glob_before = []
                 outs = []
                 faulted = False
                 for _rep in range(2):
                     mapper.reset_rw()
                     mapper.reset_arena()
                     rng = random.Random(seed)
-                    buf_init = [
+                    for bi, b in enumerate(bufs):
                         _fill_buf_deterministic(
                             b, BUF_SIZE, rng, zero_bg,
                             ptr_rich=ptr_rich, arena_base=mapper.arena_base, vtable_ptr=vtable_ptr, buf_index=bi,
                         )
-                        for bi, b in enumerate(bufs)
-                    ]
+                    _apply_case_setup(mapper, bufs, cand, bss_globals, tls_buf, tls_base, vtable_ptr)
                     if _rep == 0:
-                        snaps_before = buf_init
-                    st = _seed_state_ex(cand, bufs, gp_mask, stack_argc, mapper.arena_base)
+                        snaps_before = [ctypes.string_at(b, BUF_SIZE) for b in bufs]
+                        glob_before = [ctypes.string_at(ga, 64) for ga in obs_rw_addrs]
+                    st = _seed_state_ex(
+                        cand, bufs, gp_mask, stack_argc, mapper.arena_base,
+                        vtable_ptr=vtable_ptr, tls_base=tls_base,
+                    )
                     if lm is not None:
                         lm.__v2_reset(seed)
                     sig = lib.native_call_ex(fn_ptr, ctypes.byref(st), DEFAULT_TIMEOUT_US)
@@ -693,15 +848,16 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
                         faulted = True
                         break
                     after = [ctypes.string_at(b, BUF_SIZE) for b in bufs]
+                    glob_after = [ctypes.string_at(ga, 64) for ga in obs_rw_addrs]
                     chash = int(lm.__v2_hash()) if lm is not None else 0
                     ccnt = int(lm.__v2_call_count()) if lm is not None else 0
-                    outs.append((int(st.rax_out), bytes(st.xmm0_out), after, chash, ccnt))
+                    outs.append((int(st.rax_out), bytes(st.xmm0_out), after, glob_after, chash, ccnt))
 
                 if faulted or len(outs) != 2 or outs[0] != outs[1]:
                     continue
 
-                rax0, xmm0, after0, _chash, ccnt = outs[0]
-                mem_changed = any(a != b for a, b in zip(after0, snaps_before))
+                rax0, xmm0, after0, gafter0, _chash, ccnt = outs[0]
+                mem_changed = any(a != b for a, b in zip(after0, snaps_before)) or any(a != b for a, b in zip(gafter0, glob_before))
                 ret_obs = (
                     (ret_kind == "xmm" and xmm0 != b"\x00" * 16)
                     or (ret_kind != "void" and rax0 != 0)
@@ -717,6 +873,8 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
             if lm is not None:
                 _dlclose(getattr(lm, "_handle", None))
                 lm = None
+            if tls_buf:
+                lib.native_free_mem(tls_buf, TLS_BLOCK_SIZE)
             for b in bufs:
                 lib.native_free_mem(b, BUF_SIZE)
 
@@ -725,7 +883,7 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
     if not observable_any:
         raise ValueError(f"native_diff_v2: no observable effect across {len(selected)} hardware cases for {fn_name}")
 
-    return {
+    spec_out = {
         "schema": SCHEMA_VERSION,
         "kind": "native_diff_v2",
         "function": fn_name,
@@ -743,6 +901,11 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
         "has_indirect_call": has_indirect,
         "cases": selected,
     }
+    if uses_fs_tls:
+        spec_out["uses_fs_tls"] = True
+    if bss_globals:
+        spec_out["bss_globals"] = bss_globals
+    return spec_out
 
 
 def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> str:
@@ -767,14 +930,30 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
     if lib_path is not None:
         globals_ref = [f"D_{hx}" for hx in _extract_globals_from_so(Path(lib_path))]
 
-    # Identify RW global addresses to diff (64-byte window each)
+    bss_globals = [int(x) for x in (spec.get("bss_globals") or [])]
+    uses_fs_tls = bool(spec.get("uses_fs_tls", False))
+
+    # Identify RW global addresses to diff (64-byte window each) — union of candidate refs & spec bss_globals
     rw_global_addrs: list[tuple[str, int]] = []
+    seen_gva: set[int] = set()
     for gname in globals_ref:
         g_va = int(gname[2:], 16)
+        if g_va in seen_gva:
+            continue
         g_abs = mapper.base + g_va
         for rw_start, rw_sz in mapper.rw_mappings:
             if rw_start <= g_abs and g_abs + 64 <= rw_start + rw_sz:
                 rw_global_addrs.append((gname, g_abs))
+                seen_gva.add(g_va)
+                break
+    for g_va in bss_globals:
+        if g_va in seen_gva:
+            continue
+        g_abs = mapper.base + g_va
+        for rw_start, rw_sz in mapper.rw_mappings:
+            if rw_start <= g_abs and g_abs + 64 <= rw_start + rw_sz:
+                rw_global_addrs.append((f"D_{g_va:08X}", g_abs))
+                seen_gva.add(g_va)
                 break
 
     # Reuse the EXACT SAME 6 buffer addresses for retail and candidate so pointer-valued
@@ -782,6 +961,8 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
     bufs = [lib.native_alloc_rw(BUF_SIZE) for _ in range(6)]
     if any(not b for b in bufs):
         raise OSError("native_alloc_rw failed")
+    tls_buf = int(lib.native_alloc_rw(TLS_BLOCK_SIZE) or 0) if uses_fs_tls else 0
+    tls_base = (tls_buf + TLS_OFFSET) if tls_buf else 0
 
     with tempfile.TemporaryDirectory(prefix=f"nv2_exec_{fn_name}_") as tmp:
         mocks_so = Path(tmp) / "mocks.so"
@@ -829,15 +1010,18 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
                 mapper.reset_rw()
                 mapper.reset_arena()
                 rng = random.Random(seed)
-                snaps = [
+                for bi, b in enumerate(bufs):
                     _fill_buf_deterministic(
                         b, BUF_SIZE, rng, zero_bg,
                         ptr_rich=ptr_rich, arena_base=mapper.arena_base, vtable_ptr=vtable_ptr, buf_index=bi,
                     )
-                    for bi, b in enumerate(bufs)
-                ]
+                _apply_case_setup(mapper, bufs, case, bss_globals, tls_buf, tls_base, vtable_ptr)
+                snaps = [ctypes.string_at(b, BUF_SIZE) for b in bufs]
 
-                st_a = _seed_state_ex(case, bufs, gp_mask, stack_argc, mapper.arena_base)
+                st_a = _seed_state_ex(
+                    case, bufs, gp_mask, stack_argc, mapper.arena_base,
+                    vtable_ptr=vtable_ptr, tls_base=tls_base,
+                )
                 if lm is not None:
                     lm.__v2_reset(seed)
                 sig_a = lib.native_call_ex(retail_ptr, ctypes.byref(st_a), DEFAULT_TIMEOUT_US)
@@ -856,7 +1040,11 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
                 mapper.reset_arena()
                 for b, s in zip(bufs, snaps):
                     ctypes.memmove(b, s, BUF_SIZE)
-                st_b = _seed_state_ex(case, bufs, gp_mask, stack_argc, mapper.arena_base)
+                _apply_case_setup(mapper, bufs, case, bss_globals, tls_buf, tls_base, vtable_ptr)
+                st_b = _seed_state_ex(
+                    case, bufs, gp_mask, stack_argc, mapper.arena_base,
+                    vtable_ptr=vtable_ptr, tls_base=tls_base,
+                )
                 if lm is not None:
                     lm.__v2_reset(seed)
                 sig_b = lib.native_call_ex(cand_ptr, ctypes.byref(st_b), DEFAULT_TIMEOUT_US)
@@ -909,6 +1097,8 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
             if lm is not None:
                 _dlclose(getattr(lm, "_handle", None))
                 lm = None
+            if tls_buf:
+                lib.native_free_mem(tls_buf, TLS_BLOCK_SIZE)
             for b in bufs:
                 lib.native_free_mem(b, BUF_SIZE)
 

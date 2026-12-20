@@ -213,16 +213,30 @@ typedef struct __attribute__((aligned(16))) {
     uint64_t fault_rip;         /* 368 */
     uint64_t arena_base;        /* 376 */
     uint64_t arena_size;        /* 384 */
-    uint64_t arena_fill_seed;   /* 392 */
+    uint64_t arena_fill_seed;   /* 392: 0=zero, 0xFFFFFFFFFFFFFFFF=ptr-rich, else splitmix64 */
     uint32_t demand_pages_hit;  /* 400 */
     uint32_t _pad2;             /* 404 */
+    uint64_t vtable_ptr;        /* 408: optional mock vtable ptr for ptr-rich arena slot 0 */
+    uint64_t tls_base;          /* 416: optional isolated FS base for fs:[...] TLS functions */
 } NativeCallStateEx;
 
 static __thread volatile uint64_t g_ex_arena_base = 0;
 static __thread volatile uint64_t g_ex_arena_size = 0;
 static __thread volatile uint64_t g_ex_arena_seed = 0;
+static __thread volatile uint64_t g_ex_vtable_ptr = 0;
 static __thread volatile uint32_t g_ex_demand_hits = 0;
 static __thread volatile uint64_t g_ex_fault_rip = 0;
+/* Process-global (RIP-relative, NOT __thread!) so _fault_handler_ex can restore host FS
+ * BEFORE touching any __thread variable when executing a custom-FS TLS function. */
+static volatile uint64_t g_ex_saved_fs_base = 0;
+static volatile uint64_t g_ex_active_tls_base = 0;
+
+#ifndef ARCH_SET_FS
+#define ARCH_SET_FS 0x1002
+#endif
+#ifndef ARCH_GET_FS
+#define ARCH_GET_FS 0x1003
+#endif
 
 static inline uint64_t _splitmix64(uint64_t *state) {
     uint64_t z = (*state += 0x9E3779B97F4A7C15ULL);
@@ -232,6 +246,11 @@ static inline uint64_t _splitmix64(uint64_t *state) {
 }
 
 static void _fault_handler_ex(int sig, siginfo_t *info, void *uctx) {
+    uint64_t saved_fs = g_ex_saved_fs_base;
+    uint64_t active_tls = g_ex_active_tls_base;
+    if (saved_fs) {
+        syscall(SYS_arch_prctl, ARCH_SET_FS, saved_fs);
+    }
     if (!g_in_call) {
         signal(sig, SIG_DFL);
         raise(sig);
@@ -244,13 +263,31 @@ static void _fault_handler_ex(int sig, siginfo_t *info, void *uctx) {
         uint64_t page = faddr & ~4095ULL;
         if (mprotect((void *)(uintptr_t)page, 4096, PROT_READ | PROT_WRITE) == 0) {
             uint64_t *dst = (uint64_t *)(uintptr_t)page;
-            uint64_t s = g_ex_arena_seed ^ (page >> 12) ^ 0xA5A5A5A5A5A5A5A5ULL;
-            if (g_ex_arena_seed == 0) {
+            uint64_t seed = g_ex_arena_seed;
+            if (seed == 0) {
                 for (int i = 0; i < 512; i++) dst[i] = 0;
+            } else if (seed == 0xFFFFFFFFFFFFFFFFULL) {
+                /* Pointer-rich self-referential arena fill: supports arbitrary N-level pointer
+                 * chasing (a->b->c->d) and nested vtable dispatch (slot 0 -> vtable_ptr). */
+                uint64_t page_idx = (page - g_ex_arena_base) >> 12;
+                uint64_t span = g_ex_arena_size > 0x20000ULL ? (g_ex_arena_size - 0x20000ULL) : 4096ULL;
+                uint64_t base_off = ((page_idx + 1ULL) * 0x20000ULL) % span;
+                for (int i = 0; i < 512; i++) {
+                    if (i == 0 && g_ex_vtable_ptr) {
+                        dst[i] = g_ex_vtable_ptr;
+                    } else {
+                        uint64_t off = (base_off + (uint64_t)i * 0x10000ULL) % span;
+                        dst[i] = g_ex_arena_base + off;
+                    }
+                }
             } else {
+                uint64_t s = seed ^ (page >> 12) ^ 0xA5A5A5A5A5A5A5A5ULL;
                 for (int i = 0; i < 512; i++) dst[i] = _splitmix64(&s);
             }
             g_ex_demand_hits++;
+            if (active_tls) {
+                syscall(SYS_arch_prctl, ARCH_SET_FS, active_tls);
+            }
             return; /* Resume faulting instruction transparently */
         }
     }
@@ -263,6 +300,8 @@ static void _fault_handler_ex(int sig, siginfo_t *info, void *uctx) {
         g_ex_fault_rip = 0;
     }
     g_in_call = 0;
+    g_ex_saved_fs_base = 0;
+    g_ex_active_tls_base = 0;
     siglongjmp(g_jmp, sig ? sig : 1);
 }
 
@@ -348,7 +387,15 @@ int native_call_ex(void *fn_ptr, NativeCallStateEx *st, int timeout_us) {
     g_ex_arena_base = st->arena_base;
     g_ex_arena_size = st->arena_size;
     g_ex_arena_seed = st->arena_fill_seed;
+    g_ex_vtable_ptr = st->vtable_ptr;
     g_ex_demand_hits = 0;
+
+    uint64_t saved_fs = 0;
+    if (st->tls_base != 0) {
+        if (syscall(SYS_arch_prctl, ARCH_GET_FS, &saved_fs) != 0) {
+            saved_fs = 0;
+        }
+    }
 
     memset(&zero_it, 0, sizeof(zero_it));
     if (timeout_us > 0) {
@@ -361,9 +408,24 @@ int native_call_ex(void *fn_ptr, NativeCallStateEx *st, int timeout_us) {
     int jumped = sigsetjmp(g_jmp, 1);
     if (jumped == 0) {
         g_in_call = 1;
+        if (saved_fs != 0 && st->tls_base != 0) {
+            g_ex_saved_fs_base = saved_fs;
+            g_ex_active_tls_base = st->tls_base;
+            syscall(SYS_arch_prctl, ARCH_SET_FS, st->tls_base);
+        }
         _invoke_trampoline_ex(fn_ptr, st);
+        if (saved_fs != 0 && st->tls_base != 0) {
+            syscall(SYS_arch_prctl, ARCH_SET_FS, saved_fs);
+            g_ex_saved_fs_base = 0;
+            g_ex_active_tls_base = 0;
+        }
         g_in_call = 0;
     } else {
+        if (saved_fs != 0) {
+            syscall(SYS_arch_prctl, ARCH_SET_FS, saved_fs);
+        }
+        g_ex_saved_fs_base = 0;
+        g_ex_active_tls_base = 0;
         g_in_call = 0;
         st->signal_caught = g_caught_sig ? g_caught_sig : jumped;
         st->fault_addr = g_fault_addr;
@@ -372,6 +434,7 @@ int native_call_ex(void *fn_ptr, NativeCallStateEx *st, int timeout_us) {
     st->demand_pages_hit = g_ex_demand_hits;
     g_ex_arena_base = 0;
     g_ex_arena_size = 0;
+    g_ex_vtable_ptr = 0;
 
     if (timeout_us > 0) {
         setitimer(ITIMER_REAL, &zero_it, NULL);
