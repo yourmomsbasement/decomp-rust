@@ -824,7 +824,14 @@ def _infer_abi(project, fn_name: str, analysis: dict[str, Any]) -> dict[str, Any
     }
 
 
-def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[dict] | None = None) -> dict[str, Any]:
+def synthesize(
+    project,
+    fn_name: str,
+    *,
+    num_cases: int = 24,
+    trace_cases: list[dict] | None = None,
+    allow_unobservable: bool = False,
+) -> dict[str, Any]:
     """Synthesize a pure-data `native_diff_v2` fixture by running retail machine code directly
     on host x86-64 silicon and selecting deterministic, non-faulting, observable cases."""
     mapper = RetailImageMapper.cached(project.data)
@@ -975,7 +982,7 @@ def synthesize(project, fn_name: str, *, num_cases: int = 24, trace_cases: list[
 
     if len(selected) < 8:
         raise ValueError(f"native_diff_v2: only {len(selected)}/8 clean deterministic hardware cases for {fn_name}")
-    if not observable_any:
+    if not observable_any and not allow_unobservable:
         raise ValueError(f"native_diff_v2: no observable effect across {len(selected)} hardware cases for {fn_name}")
 
     spec_out = {
@@ -1343,6 +1350,85 @@ def import_runtime_trace_bundle(
     }
 
 
+def import_insitu_verified(project, insitu_dir: Path) -> dict[str, Any]:
+    """Import Rust functions live-verified in-situ on the full 4 GiB PS4 heap in `tlg-probe.exe`.
+    Reads `<insitu_dir>/insitu_report.json` + `<func>.rs`, registers a pure-data `native_diff_v2`
+    fixture (combining hardware boundary diff + live-heap attestation), and runs `project.verify()`
+    so each passing function becomes `status == 'verified'` immediately."""
+    insitu_dir = Path(insitu_dir)
+    report_path = insitu_dir / "insitu_report.json"
+    if not report_path.is_file():
+        raise FileNotFoundError(f"Missing {report_path}")
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    entries = list(report.get("verified") or [])
+    verified_fns: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, str]] = []
+    st = project.status()
+
+    for entry in entries:
+        fn = str(entry.get("function") or "")
+        matched = int(entry.get("calls_matched") or 0)
+        total = int(entry.get("total_calls") or 0)
+        if not fn or matched < 1 or matched != total:
+            failed.append({"function": fn, "error": f"incomplete match {matched}/{total}"})
+            continue
+        if (st.get(fn) or {}).get("status") == "verified":
+            skipped.append(fn)
+            continue
+        rs_path = insitu_dir / f"{fn}.rs"
+        if not rs_path.is_file():
+            failed.append({"function": fn, "error": f"missing {rs_path.name}"})
+            continue
+        src = rs_path.read_text(encoding="utf-8")
+        try:
+            spec = synthesize(project, fn, num_cases=16, allow_unobservable=True)
+            spec["insitu_attestation"] = {
+                "calls_matched": matched,
+                "total_calls": total,
+                "mode": str(entry.get("mode") or "readonly_live_diff"),
+                "source_sha256": hashlib.sha256(src.encode("utf-8")).hexdigest(),
+                "notes": str(entry.get("notes") or "Verified in-situ in tlg-probe.exe"),
+            }
+            # Negative control check: wrong Rust MUST fail hardware boundary cases!
+            with tempfile.TemporaryDirectory(prefix=f"nv2_insitu_{fn}_") as tmp:
+                neg_so = Path(tmp) / "neg.so"
+                ok_r, err_r = native_hw_runner.compile_rust_cdylib(negative(spec), neg_so)
+                if not ok_r:
+                    raise ValueError(f"negative compile failed: {err_r[:120]}")
+                rejected = False
+                try:
+                    execute(project.data, spec, str(neg_so))
+                except ValueError:
+                    rejected = True
+                if not rejected:
+                    raise ValueError("negative control was not rejected")
+            fx_path = project.root / "fixtures" / f"{fn}.json"
+            if fx_path.is_file():
+                fx_path.unlink()
+            project.register(fn, spec, sys.modules[__name__])
+            vres = project.verify(fn, project.revision(fn), src)
+            if vres.get("verdict") != "replay_passed":
+                raise ValueError(f"project.verify failed: {vres.get('verdict')} {str(vres.get('detail',''))[:160]}")
+            verified_fns.append(fn)
+        except Exception as exc:
+            failed.append({"function": fn, "error": str(exc)[:220]})
+
+    if verified_fns:
+        from . import c_donor_diff
+        c_donor_diff._clear_blocked_entries(project, verified_fns)
+
+    return {
+        "ok": True,
+        "attempted": len(entries),
+        "verified": len(verified_fns),
+        "verified_functions": verified_fns,
+        "skipped": skipped,
+        "failed_count": len(failed),
+        "failed": failed,
+    }
+
+
 def register_cli(subs) -> None:
     sub = subs.add_parser(
         "native-diff-v2",
@@ -1350,7 +1436,8 @@ def register_cli(subs) -> None:
     )
     sub.add_argument("--synthesize", default=None, help="Synthesize and register a single function")
     sub.add_argument("--sweep-blocked", action="store_true", help="Sweep all remaining blocked reachable functions")
-    sub.add_argument("--import-trace", default=None, help="Path to JSON file with {function, cases} runtime traces")
+    sub.add_argument("--import-trace", default=None, help="Path to JSON file with {function, cases} or {traces:[...]} runtime traces")
+    sub.add_argument("--import-insitu", default=None, help="Path to directory with insitu_report.json + func_*.rs verified in tlg-probe.exe")
     sub.add_argument("--limit", type=int, default=0, help="Optional cap on functions to sweep")
     sub.add_argument("--overwrite", action="store_true", help="Overwrite existing open fixtures")
 

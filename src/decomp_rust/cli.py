@@ -1458,6 +1458,8 @@ def main():
                     result = native_diff_v2.import_runtime_trace_bundle(
                         p, payload, overwrite_existing=True
                     )
+                elif a.import_insitu:
+                    result = native_diff_v2.import_insitu_verified(p, Path(a.import_insitu))
                 elif a.sweep_blocked:
                     import sqlite3
                     st = p.status()
