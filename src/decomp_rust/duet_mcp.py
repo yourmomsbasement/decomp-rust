@@ -554,8 +554,17 @@ class DuetMcpService:
             }
 
         packets = []
+        synced_once = False
         for fn, rmode, info in chosen:
-            pkt = library.packet(project, fn, compact=True)
+            try:
+                pkt = library.packet(project, fn, compact=True)
+            except ValueError as exc:
+                if "Unknown function" in str(exc) and not synced_once:
+                    library.sync(project)
+                    synced_once = True
+                    pkt = library.packet(project, fn, compact=True)
+                else:
+                    raise
             pkt["duet_mode"] = rmode
             pkt["duet_note"] = info
             packets.append(pkt)

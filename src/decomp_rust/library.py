@@ -321,7 +321,22 @@ def _spec_extern_decls(name,spec,root=None):
 
 def packet(project,name,*,compact=False):
     from .cli import CASES
-    data=entry(project.root,name)
+    try:
+        data=entry(project.root,name)
+    except ValueError:
+        brief=project.brief(name)
+        prof=project.profile(name)
+        asm_str="\n".join(brief.get("assembly") or [])
+        data=dict(
+            name=name,
+            address=int(prof["address"]),
+            size=int(prof["size"]),
+            assembly=asm_str,
+            notes=[],
+            builds=[],
+            source="",
+            result=None,
+        )
     registered=name in CASES or (project.root/"fixtures"/(name+".json")).is_file()
     spec={}
     with closing(connect(project.root)) as db:
