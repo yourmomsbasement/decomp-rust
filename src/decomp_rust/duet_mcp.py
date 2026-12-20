@@ -675,6 +675,10 @@ class DuetMcpService:
             if fspec.get("kind") == "c_donor_diff":
                 out["verification_engine"] = "c_donor_diff_native_hw"
                 out["c_donor_diff_mode"] = fspec.get("mode", "leaf_diff")
+            elif fspec.get("kind") == "native_diff_v2":
+                out["verification_engine"] = "native_diff_v2_hw"
+                out["native_diff_v2_cases"] = len(fspec.get("cases") or [])
+                out["native_diff_v2_schema"] = int(fspec.get("schema", 1))
         except Exception:
             pass
         sym_meta = readability_polish.load_symbol_names(self.root).get(fn)

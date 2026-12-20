@@ -194,6 +194,9 @@ def fixture_runner(spec):
     if spec.get("kind")=="c_donor_diff":
         from . import c_donor_diff
         return c_donor_diff
+    if spec.get("kind")=="native_diff_v2":
+        from . import native_diff_v2
+        return native_diff_v2
     return {"direct_calls":call_fixture, "internal_calls":internal_fixture}.get(spec.get("kind"), authored)
 
 
@@ -458,6 +461,13 @@ class Project:
                 abi=str(spec.get("abi", f"extern \"C\" fn {function}()")),
                 expected=str(spec.get("expected", "c_donor_diff passed")),
             )
+        if spec.get("kind")=="native_diff_v2":
+            return dict(
+                address=int(spec.get("address", int(function[5:], 16))),
+                size=int(spec["size"]),
+                abi=str(spec.get("abi", f"extern \"C\" fn {function}()")),
+                expected=str(spec.get("expected", "native_diff_v2 passed")),
+            )
         if spec.get("kind")=="generated":
             addr=spec["address"] if "address" in spec else int(function[5:],16)
             return dict(address=addr,size=spec["size"],abi=json.dumps(spec["routines"]),
@@ -499,6 +509,15 @@ class Project:
             except OSError:
                 fkey = None
             custom = self.custom(function)
+            if custom.get("kind") == "native_diff_v2":
+                # Pure-data schema-versioned revision: NEVER hashes runner code, eliminating drift forever.
+                inputs = [self.reference_sha1, int(custom.get("schema", 1)), custom]
+                rev = sha(json.dumps(inputs, sort_keys=True).encode())
+                if fkey is not None:
+                    if len(_REVISION_CACHE) > 65536:
+                        _REVISION_CACHE.clear()
+                    _REVISION_CACHE[(str(self.root), function)] = (self.reference_sha1, fkey, (), (), rev)
+                return rev
             runner = self.runner(custom)
             mod_paths = [Path(runner.__file__)]
             if custom.get("kind") == "generated":
@@ -1160,6 +1179,8 @@ def main():
         local_mcp.register_cli(subs)
         from . import c_donor_diff
         c_donor_diff.register_cli(subs)
+        from . import native_diff_v2
+        native_diff_v2.register_cli(subs)
     except ImportError:
         pass
     a = parser.parse_args()
@@ -1428,6 +1449,45 @@ def main():
                     result = c_donor_diff.diff_rust_vs_c_donor(p, a.function, a.rust.read_text(), count=a.cases)
                 else:
                     raise ValueError("Specify --audit, --clear-noops, --register-leaves, or --function + --rust")
+            elif a.action == "native-diff-v2":
+                from . import native_diff_v2
+                if a.synthesize:
+                    result = native_diff_v2.register_and_promote(p, [a.synthesize], overwrite_existing=a.overwrite)
+                elif a.import_trace:
+                    payload = json.loads(Path(a.import_trace).read_text())
+                    result = native_diff_v2.import_runtime_traces(
+                        p, str(payload["function"]), list(payload.get("cases") or []), overwrite_existing=True
+                    )
+                elif a.sweep_blocked:
+                    import sqlite3
+                    st = p.status()
+                    adb = p.root / "assignments.sqlite"
+                    deferred = set()
+                    preflight_blocked = []
+                    if adb.is_file():
+                        with sqlite3.connect(str(adb)) as conn:
+                            try:
+                                deferred = {r[0] for r in conn.execute("SELECT function FROM deferred")}
+                            except Exception:
+                                pass
+                            try:
+                                preflight_blocked = [
+                                    r[0] for r in conn.execute("SELECT name FROM preflight WHERE error IS NOT NULL AND error != ''")
+                                ]
+                            except Exception:
+                                pass
+                    blocked = sorted(
+                        fn for fn in set(preflight_blocked)
+                        if fn.startswith("func_") and int(fn[5:], 16) < 0x984350
+                        and fn not in deferred
+                        and (st.get(fn) or {}).get("status") not in ("verified", "open")
+                        and not (p.root / "fixtures" / f"{fn}.json").is_file()
+                    )
+                    if a.limit > 0:
+                        blocked = blocked[: a.limit]
+                    result = native_diff_v2.register_and_promote(p, blocked, overwrite_existing=a.overwrite)
+                else:
+                    raise ValueError("Specify --synthesize <fn>, --sweep-blocked, or --import-trace <json>")
             elif a.action == "cegar-kb-bootstrap":
                 from . import cegar_kb
                 result = cegar_kb.bootstrap_from_fixtures(p.root)

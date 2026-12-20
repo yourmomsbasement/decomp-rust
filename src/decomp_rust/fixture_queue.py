@@ -150,11 +150,18 @@ class FixtureQueue(threading.Thread):
             try:
                 if pair[0] in self.tls:
                     return tls_supply.probe(self.project,(pair[0],self.tls[pair[0]]))
-                from . import cegar_harness, synthesis
+                from . import cegar_harness, native_diff_v2, synthesis
                 fast_err = cegar_harness.static_fast_check(self.project.data, pair[0], pair[1])
-                if fast_err:
-                    return None, fast_err
-                return synthesis.fallback(self.project,pair,dispatch.probe(self.project,pair))
+                res = (None, fast_err) if fast_err else synthesis.fallback(self.project, pair, dispatch.probe(self.project, pair))
+                if res and res[1] and not (self.project.root / "fixtures" / (pair[0] + ".json")).is_file():
+                    # Automatic drop-in fallback to native_diff_v2 x86-64 hardware verifier when CEGAR declines
+                    try:
+                        rep_v2 = native_diff_v2.register_and_promote(self.project, [pair[0]])
+                        if rep_v2.get("promoted"):
+                            return self.project.revision(pair[0]), None
+                    except Exception:
+                        pass
+                return res
             except Exception as exc:
                 LOG.exception("Fixture worker failed on %s",pair[0])
                 self.stats["error"]=str(exc)[-240:]

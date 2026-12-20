@@ -40,6 +40,7 @@ _SUPPORTED_RUNNERS = {
     "gen15_synth.py": "decomp_rust.gen15_synth",
     "gen17_runner.py": "decomp_rust.gen17_runner",
     "c_donor_diff.py": "decomp_rust.c_donor_diff",
+    "native_diff_v2.py": "decomp_rust.native_diff_v2",
 }
 _PKG_DIR = Path(__file__).resolve().parent
 
