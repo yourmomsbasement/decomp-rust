@@ -315,12 +315,14 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
 
 
 def _run_entry_17(guest, entry, args=(), limit=8192, seed=0, stack_seed=None, invert_stack=False):
-    """Gen-17 `_run_entry` supporting high step limits (up to 1,000,000 insns / 3s) for fixed
-    large loops (e.g. 65,536-entry hash table scans) without editing frozen general_synth.py."""
+    """Gen-17 `_run_entry` supporting high step limits (up to 400,000 insns / 0.8s), up to 16
+    stack args, and a deterministic caller-arg page at STACK_TOP (`0x40010000`) for SysV x86-64
+    pass-by-value stack structs (`lea reg, [rbp + 0x10]`) without editing frozen general_synth.py."""
     import random
     import struct
     step_cap = int(guest.spec.get("step_limit") or 0)
-    if step_cap <= 100000 and len(args) <= 6 + rrt.gs.MAX_STACK_ARGS:
+    ext_stack = bool(guest.spec.get("extended_stack_args"))
+    if step_cap <= 100000 and not ext_stack and len(args) <= 6 + rrt.gs.MAX_STACK_ARGS:
         return super(type(guest), guest)._run_entry(
             entry, args=args, limit=limit, seed=seed, stack_seed=stack_seed, invert_stack=invert_stack
         )
@@ -336,6 +338,16 @@ def _run_entry_17(guest, entry, args=(), limit=8192, seed=0, stack_seed=None, in
     if invert_stack:
         s_bytes = bytes(b ^ 0xFF for b in s_bytes)
     vm.mem_write(rt.STACK_BASE, s_bytes)
+    if ext_stack:
+        stack_top = rt.STACK_BASE + 65536
+        if not getattr(guest, "_stack_top_mapped", False):
+            try:
+                guest.map(stack_top, 4096, rt.RW)
+            except Exception:
+                pass
+            guest._stack_top_mapped = True
+        # Deterministic, non-inverted caller stack-arg bytes above STACK_TOP (shared across retail/Rust & poison=31/799)
+        vm.mem_write(stack_top, random.Random(seed ^ 0x57AC4).randbytes(4096))
     if len(args) <= 6:
         sp = rt.STACK_BASE + 65536 - 8
     else:

@@ -3001,7 +3001,8 @@ def synthesize(image, name, size=None):
             if "Instruction bound" in msg and not sp.get("step_limit"):
                 sp17 = dict(sp, generation=17, step_limit=400_000)
                 return _enrich_with_abi_oracle(name, gen17_runner.execute(image, sp17))
-            if "READ_UNMAPPED (stack)" in msg and not sp.get("extended_stack_args"):
+            gp_n = sum(1 for t in (sp.get("routines", {}).get(name, {}).get("args") or []) if t in ("ptr", "u8", "u16", "u32", "u64"))
+            if ("READ_UNMAPPED (stack)" in msg or ("READ_UNMAPPED" in msg and gp_n >= 10)) and not sp.get("extended_stack_args"):
                 full_ext = gen17_runner.resolve_full_symbol_size(image, name, size)
                 if full_ext is not None:
                     f_mock = tuple(sp.get("contract", {}).get("force_mock") or callees)
