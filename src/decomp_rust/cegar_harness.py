@@ -3001,6 +3001,23 @@ def synthesize(image, name, size=None):
             if "Instruction bound" in msg and not sp.get("step_limit"):
                 sp17 = dict(sp, generation=17, step_limit=400_000)
                 return _enrich_with_abi_oracle(name, gen17_runner.execute(image, sp17))
+            if "READ_UNMAPPED (stack)" in msg and not sp.get("extended_stack_args"):
+                full_ext = gen17_runner.resolve_full_symbol_size(image, name, size)
+                if full_ext is not None:
+                    f_mock = tuple(sp.get("contract", {}).get("force_mock") or callees)
+                    sp17 = gen17_runner.plan_gen17_extended(image, name, full_ext, force_mock=f_mock)
+                    for rname, rinfo in sp17.get("routines", {}).items():
+                        if isinstance(rinfo, dict):
+                            if rname == name:
+                                _sanitize_return_type(image, rname, rinfo)
+                            elif not isinstance(rinfo.get("returns"), str):
+                                rinfo["returns"] = "void"
+                    _inherit_tail_call_arity(image, name, sp17)
+                    sp17["generation"] = 17
+                    sp17["synthesis"] = "cegar_differential"
+                    sp17["extended_stack_args"] = True
+                    sp17["code_size"] = full_ext
+                    return _enrich_with_abi_oracle(name, gen17_runner.execute(image, sp17))
             raise
 
     if callees and ((spec.get("size") or 0) > 512 or len(callees) >= 4):

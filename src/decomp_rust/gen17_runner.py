@@ -52,6 +52,7 @@ FLOAT_BITS = rrt.FLOAT_BITS
 MAX_ROOT_SIZE = rrt.MAX_ROOT_SIZE
 MAX_ROOT_SIZE_17 = 65536
 MAX_STEPS_17 = 400_000
+MAX_STACK_ARGS_17 = 16
 require = rrt.require
 negative = rrt.negative
 check_type = rrt.check_type
@@ -290,6 +291,7 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
     except ImportError:
         import general_synth as _gs
     orig_gs_max_slots = _gs.MAX_SLOTS
+    orig_gs_max_stack = _gs.MAX_STACK_ARGS
     orig_g15_max_slots = getattr(g15, "MAX_SLOTS", orig_gs_max_slots)
 
     def _patched_decode(addr, frame_size, limit=rrt.MAX_ROOT_SIZE):
@@ -299,6 +301,7 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
 
     elf.decode_extent = _patched_decode
     _gs.MAX_SLOTS = max(orig_gs_max_slots, MAX_SLOTS_17)
+    _gs.MAX_STACK_ARGS = max(orig_gs_max_stack, MAX_STACK_ARGS_17)
     if hasattr(g15, "MAX_SLOTS"):
         g15.MAX_SLOTS = max(orig_g15_max_slots, MAX_SLOTS_17)
     try:
@@ -306,6 +309,7 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
     finally:
         elf.decode_extent = orig_decode
         _gs.MAX_SLOTS = orig_gs_max_slots
+        _gs.MAX_STACK_ARGS = orig_gs_max_stack
         if hasattr(g15, "MAX_SLOTS"):
             g15.MAX_SLOTS = orig_g15_max_slots
 
@@ -316,13 +320,13 @@ def _run_entry_17(guest, entry, args=(), limit=8192, seed=0, stack_seed=None, in
     import random
     import struct
     step_cap = int(guest.spec.get("step_limit") or 0)
-    if step_cap <= 100000:
+    if step_cap <= 100000 and len(args) <= 6 + rrt.gs.MAX_STACK_ARGS:
         return super(type(guest), guest)._run_entry(
             entry, args=args, limit=limit, seed=seed, stack_seed=stack_seed, invert_stack=invert_stack
         )
-    eff_limit = max(int(limit), min(step_cap, MAX_STEPS_17))
+    eff_limit = max(int(limit), min(step_cap, MAX_STEPS_17)) if step_cap > 0 else int(limit)
     rt = rrt.rt
-    rrt.require(len(args) <= 6 + rrt.gs.MAX_STACK_ARGS and 1 <= eff_limit <= MAX_STEPS_17, "Unsupported entry contract")
+    rrt.require(len(args) <= 6 + MAX_STACK_ARGS_17 and 1 <= eff_limit <= MAX_STEPS_17, "Unsupported entry contract")
     vm = guest.vm
     guest.events.clear()
     guest.visited.clear()
