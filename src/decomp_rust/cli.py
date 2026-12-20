@@ -1455,8 +1455,8 @@ def main():
                     result = native_diff_v2.register_and_promote(p, [a.synthesize], overwrite_existing=a.overwrite)
                 elif a.import_trace:
                     payload = json.loads(Path(a.import_trace).read_text())
-                    result = native_diff_v2.import_runtime_traces(
-                        p, str(payload["function"]), list(payload.get("cases") or []), overwrite_existing=True
+                    result = native_diff_v2.import_runtime_trace_bundle(
+                        p, payload, overwrite_existing=True
                     )
                 elif a.sweep_blocked:
                     import sqlite3

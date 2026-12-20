@@ -600,9 +600,23 @@ def _apply_case_setup(
     tls_base: int,
     vtable_ptr: int,
 ) -> None:
-    """Apply deterministic .bss singleton seeding, branch-immediate patches, and TLS block init."""
+    """Apply deterministic .bss singleton seeding, live-trace arg_bufs/global_patches,
+    branch-immediate patches, and TLS block init."""
     ptr_rich = bool(case.get("ptr_rich", False))
     zero_bg = bool(case.get("zero_bg", False))
+
+    # 0. Apply full pointee buffer snapshots from live runtime traces (arg_bufs: {"0": "<hex>", ...})
+    arg_bufs = case.get("arg_bufs")
+    if isinstance(arg_bufs, dict):
+        for k_str, hex_val in arg_bufs.items():
+            try:
+                idx = int(k_str)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= idx < len(bufs) and hex_val:
+                raw = bytes.fromhex(str(hex_val))[:BUF_SIZE]
+                if raw:
+                    ctypes.memmove(bufs[idx], raw, len(raw))
 
     # 1. Seed zeroed .bss singleton pointers with valid arena pointers on ptr_rich cases
     if ptr_rich and mapper.arena_base and bss_globals:
@@ -613,6 +627,21 @@ def _apply_case_setup(
                 if cur == 0:
                     ptr_val = mapper.arena_base + ((0x400000 + gi * 0x40000) % (ARENA_SIZE - 0x40000))
                     ctypes.memmove(g_abs, struct.pack("<Q", ptr_val), 8)
+
+    # 1b. Apply full RW global snapshots from live runtime traces (global_patches: {"0x7d3eb10": "<hex>"})
+    global_patches = case.get("global_patches")
+    if isinstance(global_patches, dict):
+        for va_str, hex_val in global_patches.items():
+            try:
+                g_va = int(str(va_str), 0)
+            except (TypeError, ValueError):
+                continue
+            if not hex_val:
+                continue
+            raw = bytes.fromhex(str(hex_val))[:4096]
+            g_abs = mapper.base + g_va
+            if raw and any(lo <= g_abs and g_abs + len(raw) <= lo + sz for lo, sz in mapper.rw_mappings):
+                ctypes.memmove(g_abs, raw, len(raw))
 
     # 2. Apply branch-immediate guided patches to arg buffers or RW globals
     _PACK_FMT = {1: "<B", 2: "<H", 4: "<I", 8: "<Q"}
@@ -1182,6 +1211,7 @@ def import_runtime_traces(
     """Import real runtime trace snapshots (e.g. from `tlg-probe.exe` or an emulator hook)
     directly into a `native_diff_v2` pure-data fixture. Each trace case may specify:
     `seed`, `gp_in` (list of 6 ints/None), `xmm_in` (list of 8 hex strings), `stack_in` (list of ints),
+    `arg_bufs` (dict of arg index -> hex bytes up to 4096B), `global_patches` (dict of RVA -> hex bytes),
     `zero_bg`, and `ptr_rich`."""
     spec = synthesize(project, fn_name, trace_cases=trace_cases)
     with tempfile.TemporaryDirectory(prefix=f"nv2_tr_{fn_name}_") as tmp:
@@ -1204,6 +1234,45 @@ def import_runtime_traces(
         from . import c_donor_diff
         c_donor_diff._clear_blocked_entries(project, [fn_name])
     return {"ok": True, "function": fn_name, "cases": len(spec["cases"]), "registered": register}
+
+
+def import_runtime_trace_bundle(
+    project,
+    payload: dict[str, Any],
+    *,
+    register: bool = True,
+    overwrite_existing: bool = True,
+) -> dict[str, Any]:
+    """Import either a single-function `{function, cases}` payload or a multi-function
+    `{traces: [{function, cases}, ...]}` runtime trace bundle from `tlg-probe.exe`."""
+    if "traces" in payload and isinstance(payload["traces"], list):
+        items = payload["traces"]
+    elif "function" in payload:
+        items = [payload]
+    else:
+        raise ValueError("Trace JSON must contain either 'traces' list or 'function' + 'cases'")
+    promoted: list[str] = []
+    failed: list[dict[str, str]] = []
+    for item in items:
+        fn = str(item.get("function") or "")
+        cases = list(item.get("cases") or [])
+        if not fn or not cases:
+            continue
+        try:
+            import_runtime_traces(
+                project, fn, cases, register=register, overwrite_existing=overwrite_existing
+            )
+            promoted.append(fn)
+        except Exception as exc:
+            failed.append({"function": fn, "error": str(exc)[:220]})
+    return {
+        "ok": True,
+        "attempted": len(items),
+        "promoted": len(promoted),
+        "promoted_functions": promoted,
+        "failed_count": len(failed),
+        "failed": failed[:30],
+    }
 
 
 def register_cli(subs) -> None:

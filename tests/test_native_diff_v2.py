@@ -117,6 +117,30 @@ class TestNativeDiffV2(unittest.TestCase):
         self.assertIs(cli.fixture_runner(spec), v2)
         self.assertEqual(len(expected_rev), 64)
 
+    def test_runtime_trace_bundle_with_arg_bufs_and_global_patches(self) -> None:
+        # Exercise arg_bufs + global_patches + bundle import (register=False so workspace stays clean)
+        bundle = {
+            "traces": [
+                {
+                    "function": "func_00612E00",
+                    "cases": [
+                        {
+                            "seed": 77,
+                            "gp_in": [0x3C00, 0, 0, 0, 0, 0],
+                            "xmm_in": ["00" * 16] * 8,
+                            "stack_in": [0, 0],
+                            "arg_bufs": {"0": "003c0000" * 16},
+                            "global_patches": {},
+                        }
+                    ],
+                }
+            ]
+        }
+        rep = v2.import_runtime_trace_bundle(self.project, bundle, register=False)
+        self.assertTrue(rep["ok"])
+        self.assertEqual(rep["promoted"], 1)
+        self.assertEqual(rep["promoted_functions"], ["func_00612E00"])
+
 
 if __name__ == "__main__":
     unittest.main()
