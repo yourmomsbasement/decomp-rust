@@ -545,9 +545,13 @@ def _seed_state_ex(
     zero_bg = bool(case.get("zero_bg", False))
 
     explicit_gp = case.get("gp_in")
+    span = (ARENA_SIZE - 0x20000) if arena_base else 1
     for k in range(6):
         if explicit_gp is not None and k < len(explicit_gp) and explicit_gp[k] is not None:
-            st.gp_in[k] = int(explicit_gp[k]) & 0xFFFFFFFFFFFFFFFF
+            v = int(explicit_gp[k]) & 0xFFFFFFFFFFFFFFFF
+            if arena_base and 0x10_0000_0000 <= v < 0x20_0000_0000:
+                v = arena_base + ((v - 0x10_0000_0000) % span)
+            st.gp_in[k] = v
         elif gp_ptr_mask & (1 << k):
             st.gp_in[k] = bufs[k]
         else:
@@ -569,7 +573,10 @@ def _seed_state_ex(
     explicit_stk = case.get("stack_in")
     for k in range(16):
         if explicit_stk is not None and k < len(explicit_stk) and explicit_stk[k] is not None:
-            st.stack_in[k] = int(explicit_stk[k]) & 0xFFFFFFFFFFFFFFFF
+            sv = int(explicit_stk[k]) & 0xFFFFFFFFFFFFFFFF
+            if arena_base and 0x10_0000_0000 <= sv < 0x20_0000_0000:
+                sv = arena_base + ((sv - 0x10_0000_0000) % span)
+            st.stack_in[k] = sv
         elif k < st.stack_argc:
             # Point extra stack args to valid RW buffers or small ints
             st.stack_in[k] = bufs[k % 6] if (not zero_bg and (k % 2 == 0)) else (0 if zero_bg else rng.randrange(0, 64))
@@ -589,6 +596,26 @@ def _seed_state_ex(
     st.vtable_ptr = int(vtable_ptr) if (ptr_rich or arena_ptr_rich) else 0
     st.tls_base = int(tls_base)
     return st
+
+
+def _remap_guest_ptrs_in_blob(raw: bytes, arena_base: int) -> bytes:
+    """Deterministically remap PS4/Windows guest heap pointers (0x10_0000_0000..0x1F_FFFF_FFFF)
+    inside a captured runtime trace buffer into our demand-paged arena while preserving
+    exact relative offsets (e.g. [begin, end) vector/buffer pointer pairs)."""
+    if not arena_base or len(raw) < 8:
+        return raw
+    n_q = len(raw) // 8
+    buf = bytearray(raw)
+    span = ARENA_SIZE - 0x20000
+    changed = False
+    for qi in range(n_q):
+        q = struct.unpack_from("<Q", buf, qi * 8)[0]
+        if 0x10_0000_0000 <= q < 0x20_0000_0000:
+            # Preserve low 24 bits (16 MiB contiguous window) so [begin, end) diffs stay exact!
+            mapped = arena_base + ((q - 0x10_0000_0000) % span)
+            struct.pack_into("<Q", buf, qi * 8, mapped)
+            changed = True
+    return bytes(buf) if changed else raw
 
 
 def _apply_case_setup(
@@ -614,7 +641,7 @@ def _apply_case_setup(
             except (TypeError, ValueError):
                 continue
             if 0 <= idx < len(bufs) and hex_val:
-                raw = bytes.fromhex(str(hex_val))[:BUF_SIZE]
+                raw = _remap_guest_ptrs_in_blob(bytes.fromhex(str(hex_val))[:BUF_SIZE], mapper.arena_base)
                 if raw:
                     ctypes.memmove(bufs[idx], raw, len(raw))
 
@@ -638,7 +665,7 @@ def _apply_case_setup(
                 continue
             if not hex_val:
                 continue
-            raw = bytes.fromhex(str(hex_val))[:4096]
+            raw = _remap_guest_ptrs_in_blob(bytes.fromhex(str(hex_val))[:4096], mapper.arena_base)
             g_abs = mapper.base + g_va
             if raw and any(lo <= g_abs and g_abs + len(raw) <= lo + sz for lo, sz in mapper.rw_mappings):
                 ctypes.memmove(g_abs, raw, len(raw))
