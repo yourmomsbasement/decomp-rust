@@ -345,11 +345,13 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
     orig_decode = elf.decode_extent
     orig_gs_slots = getattr(rrt, "MAX_SLOTS", 24)
     try:
-        from . import general_synth as _gs
+        from . import general_synth as _gs, gen13_synth as _g13, gen14_synth as _g14
     except ImportError:
-        import general_synth as _gs
+        import general_synth as _gs, gen13_synth as _g13, gen14_synth as _g14
     orig_gs_max_slots = _gs.MAX_SLOTS
     orig_gs_max_stack = _gs.MAX_STACK_ARGS
+    orig_g13_max_slots = getattr(_g13, "MAX_SLOTS", 64)
+    orig_g14_max_slots = getattr(_g14, "MAX_SLOTS", 64)
     orig_g15_max_slots = getattr(g15, "MAX_SLOTS", orig_gs_max_slots)
 
     def _patched_decode(addr, frame_size, limit=rrt.MAX_ROOT_SIZE):
@@ -360,6 +362,8 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
     elf.decode_extent = _patched_decode
     _gs.MAX_SLOTS = max(orig_gs_max_slots, MAX_SLOTS_17)
     _gs.MAX_STACK_ARGS = max(orig_gs_max_stack, MAX_STACK_ARGS_17)
+    _g13.MAX_SLOTS = max(orig_g13_max_slots, MAX_SLOTS_17)
+    _g14.MAX_SLOTS = max(orig_g14_max_slots, MAX_SLOTS_17)
     if hasattr(g15, "MAX_SLOTS"):
         g15.MAX_SLOTS = max(orig_g15_max_slots, MAX_SLOTS_17)
     try:
@@ -368,6 +372,8 @@ def _lenient_decode_ctx(image, addr_target: int, code_sz: int):
         elf.decode_extent = orig_decode
         _gs.MAX_SLOTS = orig_gs_max_slots
         _gs.MAX_STACK_ARGS = orig_gs_max_stack
+        _g13.MAX_SLOTS = orig_g13_max_slots
+        _g14.MAX_SLOTS = orig_g14_max_slots
         if hasattr(g15, "MAX_SLOTS"):
             g15.MAX_SLOTS = orig_g15_max_slots
 
