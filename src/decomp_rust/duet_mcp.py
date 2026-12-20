@@ -465,11 +465,11 @@ class DuetMcpService:
             )
             has_rq = bool(db.execute("SELECT 1 FROM sqlite_master WHERE name='readability_queue'").fetchone())
 
-            if mode in ("auto", "polish") and has_rq:
-                # Prefer critical audit findings (>=190) first, then regular readability/naming refactors
+            def _take_rq(where_extra: str) -> None:
                 rows = db.execute(
                     "SELECT function, score, priority, reason FROM readability_queue "
-                    "WHERE status='pending' ORDER BY priority DESC, score ASC, function ASC LIMIT 120"
+                    f"WHERE status='pending' AND {where_extra} "
+                    "ORDER BY priority DESC, score ASC, function ASC LIMIT 120"
                 ).fetchall()
                 for fn, score, prio, reason in rows:
                     if len(chosen) >= count:
@@ -486,6 +486,11 @@ class DuetMcpService:
                         (fn, rmode, worker, now),
                     )
 
+            # 1. Critical audit findings (>= 190) always come first
+            if mode in ("auto", "polish") and has_rq:
+                _take_rq("COALESCE(priority, 0) >= 190")
+
+            # 2. Open unverified fixtures (convert) come BEFORE regular readability polish in `auto` mode
             if len(chosen) < count and mode in ("auto", "convert"):
                 st = project.status()
                 blocked = project.tooler.pending_functions()
@@ -536,6 +541,10 @@ class DuetMcpService:
                         "VALUES(?,?,?,?, 'claimed', '')",
                         (fn, "convert", worker, now),
                     )
+
+            # 3. Regular readability / semantic naming polish (< 190) once open fixtures are drained (or mode=='polish')
+            if len(chosen) < count and mode in ("auto", "polish") and has_rq:
+                _take_rq("COALESCE(priority, 0) < 190")
 
         if not chosen:
             return {
