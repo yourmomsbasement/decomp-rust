@@ -193,9 +193,17 @@ def diff_so_vs_so(
     count: int = 128,
     timeout_us: int = 50_000,
     seed: int = 0xD1FF00,
+    mocks_so: Path | None = None,
 ) -> dict:
     """Differential-test two native x86-64 shared libraries exporting `symbol` on host silicon."""
     lib = load_native_lib()
+    lm = None
+    if mocks_so is not None:
+        lm = ctypes.CDLL(str(mocks_so), mode=ctypes.RTLD_GLOBAL)
+        lm.__cdiff_reset.argtypes = [ctypes.c_uint64]
+        lm.__cdiff_reset.restype = None
+        lm.__cdiff_hash.argtypes = []
+        lm.__cdiff_hash.restype = ctypes.c_uint64
     la = ctypes.CDLL(str(so_a))
     lb = ctypes.CDLL(str(so_b))
     fn_a = ctypes.cast(getattr(la, symbol), ctypes.c_void_p).value
@@ -218,8 +226,16 @@ def diff_so_vs_so(
                 if gp_ptr_mask & (1 << k):
                     st_b.gp_in[k] = bufs_b[k]
 
+            case_seed = (seed ^ (i * 0x9E3779B97F4A7C15)) & 0xFFFFFFFFFFFFFFFF
+            if lm is not None:
+                lm.__cdiff_reset(case_seed)
             lib.native_call(fn_a, ctypes.byref(st_a), timeout_us)
+            hash_a = lm.__cdiff_hash() if lm is not None else 0
+
+            if lm is not None:
+                lm.__cdiff_reset(case_seed)
             lib.native_call(fn_b, ctypes.byref(st_b), timeout_us)
+            hash_b = lm.__cdiff_hash() if lm is not None else 0
 
             if st_a.signal_caught != st_b.signal_caught:
                 return {
@@ -230,6 +246,12 @@ def diff_so_vs_so(
             if st_a.signal_caught != 0:
                 passed += 1
                 continue
+            if lm is not None and hash_a != hash_b:
+                return {
+                    "ok": False,
+                    "case": i,
+                    "error": f"callee/global trace mismatch: ref=0x{hash_a:x} cand=0x{hash_b:x}",
+                }
             if ret_kind in ("gp", "gp_or_void") and st_a.rax_out != st_b.rax_out:
                 if ret_kind == "gp":
                     return {

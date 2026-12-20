@@ -94,8 +94,8 @@ def _append_history(root: Path, entry: dict) -> None:
 
 def validate_rules_source(src: str) -> str | None:
     """AST-validate candidate `cegar_rules.py` source. Returns error string or None if safe."""
-    if not src or len(src) > 28_000:
-        return "Candidate source is empty or exceeds 28 KB limit"
+    if not src or len(src) > 64_000:
+        return "Candidate source is empty or exceeds 64 KB limit"
     try:
         tree = ast.parse(src)
     except SyntaxError as exc:

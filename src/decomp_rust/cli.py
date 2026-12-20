@@ -1421,6 +1421,8 @@ def main():
                     result = c_donor_diff.batch_clear_pure_noops(p)
                 elif a.register_leaves:
                     result = c_donor_diff.register_compile_ready_leaves(p)
+                elif a.register_mocked:
+                    result = c_donor_diff.register_mocked_c_donors(p)
                 elif a.function and a.rust:
                     result = c_donor_diff.diff_rust_vs_c_donor(p, a.function, a.rust.read_text(), count=a.cases)
                 else:

@@ -1113,7 +1113,7 @@ class DuetMcpService:
             "ok": True,
             "path": "src/decomp_rust/cegar_rules.py",
             "bytes": len(src),
-            "max_bytes": 28_000,
+            "max_bytes": 64_000,
             "required_hooks": list(cegar_architect._REQUIRED_HOOKS),
             "forbidden_imports": sorted(cegar_architect._FORBIDDEN_IMPORTS),
             "forbidden_calls": sorted(cegar_architect._FORBIDDEN_CALLS),

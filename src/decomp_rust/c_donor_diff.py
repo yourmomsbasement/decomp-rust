@@ -88,16 +88,69 @@ def _find_c_compiler() -> str | None:
     return None
 
 
-def compile_c_donor_cdylib(fn_name: str, c_source: str, out_so: Path) -> tuple[bool, str]:
+def compile_mock_stubs_so(callees: list[str], globals_ref: list[str], out_so: Path) -> tuple[bool, str]:
+    """Compile a shared `RTLD_GLOBAL` mock library providing deterministic extern callees
+    and shared 4096-byte aligned global buffers for both the C donor and Rust candidate."""
+    cc = _find_c_compiler()
+    if not cc:
+        return False, "Neither clang nor gcc found on PATH"
+    lines = [
+        "#include <stdint.h>",
+        "#include <string.h>",
+        "static uint64_t __cdiff_state = 0x14650fb0739d0383ULL;",
+    ]
+    for g in sorted(set(globals_ref)):
+        lines.append(f"unsigned char {g}[4096] __attribute__((aligned(16)));")
+    lines.append("void __cdiff_reset(uint64_t seed) {")
+    lines.append("    __cdiff_state = seed ^ 0x14650fb0739d0383ULL;")
+    for g in sorted(set(globals_ref)):
+        lines.append(f"    memset({g}, 0, sizeof({g}));")
+    lines.append("}")
+    lines.append("uint64_t __cdiff_hash(void) {")
+    lines.append("    uint64_t h = __cdiff_state;")
+    for g in sorted(set(globals_ref)):
+        lines.append(f"    for (int i = 0; i < 4096; i += 8) {{ uint64_t v; memcpy(&v, {g} + i, 8); h ^= v; h *= 0x100000001b3ULL; }}")
+    lines.append("    return h;")
+    lines.append("}")
+    lines.append(
+        "static uint64_t __cdiff_mock_call(uint64_t id, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {"
+        " __cdiff_state ^= (id * 0x9e3779b97f4a7c15ULL) ^ a0 ^ (a1 << 13) ^ (a2 >> 7) ^ (a3 << 29);"
+        " __cdiff_state *= 0x100000001b3ULL;"
+        " return (__cdiff_state ^ id) & 0x7FFFFFFFULL; }"
+    )
+    for c in sorted(set(callees)):
+        cid = int(c[5:], 16) if c.startswith("func_") and len(c) == 13 else (hash(c) & 0xFFFFFFFF)
+        lines.append(
+            f"uint64_t {c}(uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) "
+            f"{{ return __cdiff_mock_call(0x{cid:x}ULL, a0, a1, a2, a3); }}"
+        )
+    c_path = out_so.with_suffix(".c")
+    c_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    cmd = [cc, "-O2", "-shared", "-fPIC", "-fno-stack-protector", "-Wno-everything", str(c_path), "-o", str(out_so)]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
+    return proc.returncode == 0, (proc.stderr or "")[-1500:]
+
+
+def compile_c_donor_cdylib(
+    fn_name: str,
+    c_source: str,
+    out_so: Path,
+    *,
+    external_callees: list[str] | None = None,
+    use_external_globals: bool = False,
+) -> tuple[bool, str]:
     """Compile a standalone byte-matched C donor into a native x86-64 shared library."""
     cc = _find_c_compiler()
     if not cc:
         return False, "Neither clang nor gcc found on PATH"
     c_path = out_so.with_suffix(".c")
-    # Provide dummy definitions for any referenced D_XXXXXXXX globals so leaf C donors link cleanly
     globals_ref = sorted(set(re.findall(r"\b(D_[0-9A-Fa-f]{6,16})\b", c_source)))
-    g_decls = "\n".join(f"static unsigned char {g}[4096] __attribute__((aligned(16)));" for g in globals_ref)
-    full_c = f"{_C_PREAMBLE}\n{g_decls}\n{c_source}\n"
+    if use_external_globals:
+        g_decls = "\n".join(f"extern unsigned char {g}[4096];" for g in globals_ref)
+    else:
+        g_decls = "\n".join(f"static unsigned char {g}[4096] __attribute__((aligned(16)));" for g in globals_ref)
+    c_decls = "\n".join(f"extern uint64_t {c}();" for c in sorted(set(external_callees or [])) if c != fn_name)
+    full_c = f"{_C_PREAMBLE}\n{g_decls}\n{c_decls}\n{c_source}\n"
     c_path.write_text(full_c, encoding="utf-8")
     cmd = [
         cc,
@@ -247,16 +300,18 @@ def make_spec(project, fn_name: str, mode: str, c_source: str | None = None) -> 
             "c_source_sha256": hashlib.sha256(c_source.encode()).hexdigest(),
         }
 
-    if mode == "leaf_diff":
+    if mode in ("leaf_diff", "mocked_diff"):
         gp_in = int(finfo.get("gp_in") or 0x3F)
         ret_kind = str(finfo.get("ret") or "gp_or_void")
-        return {
+        callees = sorted({c for c in re.findall(r"\b(func_[0-9A-Fa-f]{8})\b", c_source) if c != fn_name})
+        globals_ref = sorted(set(re.findall(r"\b(D_[0-9A-Fa-f]{6,16})\b", c_source)))
+        spec_out: dict[str, Any] = {
             "function": fn_name,
             "kind": "c_donor_diff",
-            "mode": "leaf_diff",
+            "mode": mode,
             "address": addr,
             "size": size,
-            "abi": f"{_extract_c_sig(fn_name, c_source)}  [native x86-64 C-donor diff, gp_in={gp_in:#x}, ret={ret_kind}]",
+            "abi": f"{_extract_c_sig(fn_name, c_source)}  [native x86-64 C-donor {mode}, gp_in={gp_in:#x}, ret={ret_kind}]",
             "expected": "c_donor_diff passed",
             "gp_in": gp_in,
             "ret": ret_kind,
@@ -264,6 +319,10 @@ def make_spec(project, fn_name: str, mode: str, c_source: str | None = None) -> 
             "c_source": c_source,
             "c_source_sha256": hashlib.sha256(c_source.encode()).hexdigest(),
         }
+        if mode == "mocked_diff":
+            spec_out["callees"] = callees
+            spec_out["globals"] = globals_ref
+        return spec_out
 
     raise ValueError(f"Unsupported c_donor_diff mode: {mode!r}")
 
@@ -360,6 +419,41 @@ def execute(image: bytes, spec: dict[str, Any], lib_path: str | None = None) -> 
             if not res.get("ok"):
                 raise ValueError(f"c_donor_diff mismatch in {fn_name}: {json.dumps(res)[:800]}")
             return f"c_donor_diff passed ({res.get('passed', 0)}/{res.get('total', 0)} hardware diff cases)"
+
+    if mode == "mocked_diff":
+        c_source = str(spec.get("c_source") or "")
+        if not c_source:
+            raise ValueError(f"c_donor_diff spec for {fn_name} missing c_source")
+        callees = list(spec.get("callees") or [])
+        globals_ref = list(spec.get("globals") or [])
+        gp_in = int(spec.get("gp_in") or 0x3F)
+        ret_kind = str(spec.get("ret") or "gp_or_void")
+        cases = int(spec.get("cases") or 128)
+        with tempfile.TemporaryDirectory(prefix=f"cmock_{fn_name}_") as tmp:
+            tdir = Path(tmp)
+            mocks_so = tdir / "mocks.so"
+            c_so = tdir / "c_donor.so"
+            ok_m, err_m = compile_mock_stubs_so(callees, globals_ref, mocks_so)
+            if not ok_m:
+                raise ValueError(f"c_donor_diff mock stubs compile failed in {fn_name}: {err_m}")
+            ok_c, err_c = compile_c_donor_cdylib(
+                fn_name, c_source, c_so, external_callees=callees, use_external_globals=True
+            )
+            if not ok_c:
+                raise ValueError(f"c_donor_diff C donor compile failed in {fn_name}: {err_c}")
+            if lib_path is None:
+                probe = native_hw_runner.diff_so_vs_so(
+                    c_so, c_so, fn_name, gp_ptr_mask=gp_in, ret_kind=ret_kind, count=16, mocks_so=mocks_so
+                )
+                if not probe.get("ok"):
+                    raise ValueError(f"c_donor_diff mocked reference probe failed in {fn_name}: {probe}")
+                return f"c_donor_diff passed (mocked_diff reference verified, {probe.get('passed', 0)}/{probe.get('total', 0)} clean)"
+            res = native_hw_runner.diff_so_vs_so(
+                c_so, Path(lib_path), fn_name, gp_ptr_mask=gp_in, ret_kind=ret_kind, count=cases, mocks_so=mocks_so
+            )
+            if not res.get("ok"):
+                raise ValueError(f"c_donor_diff mismatch in {fn_name}: {json.dumps(res)[:800]}")
+            return f"c_donor_diff passed ({res.get('passed', 0)}/{res.get('total', 0)} mocked hardware diff cases)"
 
     raise ValueError(f"Unsupported c_donor_diff mode: {mode!r}")
 
@@ -502,14 +596,61 @@ def register_compile_ready_leaves(project, functions: list[str] | None = None) -
     }
 
 
+def register_mocked_c_donors(project, functions: list[str] | None = None) -> dict[str, Any]:
+    """Register `c_donor_diff` (`mocked_diff`) fixtures for callee-dependent C donors using
+    auto-generated deterministic C mock stubs, promoting them directly to `open`."""
+    t0 = time.monotonic()
+    if functions is None:
+        rpath = project.root / "c_donor_diff_report.json"
+        if rpath.is_file():
+            functions = list(json.loads(rpath.read_text()).get("needs_mocks") or [])
+        else:
+            functions = list(audit_unverified_c_donors(project).get("needs_mocks") or [])
+
+    st = project.status()
+    registered: list[str] = []
+    skipped: list[str] = []
+    failed: list[dict[str, str]] = []
+
+    for fn in functions:
+        cur_status = (st.get(fn) or {}).get("status")
+        if cur_status in ("verified", "open"):
+            skipped.append(fn)
+            continue
+        try:
+            fpath = project.root / "fixtures" / f"{fn}.json"
+            if fpath.is_file():
+                skipped.append(fn)
+                continue
+            spec = make_spec(project, fn, "mocked_diff")
+            project.register(fn, spec, sys.modules[__name__])
+            registered.append(fn)
+        except Exception as exc:
+            failed.append({"function": fn, "error": str(exc)[:300]})
+
+    unblocked = _clear_blocked_entries(project, registered)
+    return {
+        "ok": True,
+        "elapsed_s": round(time.monotonic() - t0, 2),
+        "attempted": len(functions),
+        "registered": len(registered),
+        "skipped": len(skipped),
+        "failed_count": len(failed),
+        "unblocked_rows": unblocked,
+        "registered_functions": registered,
+        "failed": failed[:20],
+    }
+
+
 def register_cli(subs) -> None:
     sub = subs.add_parser(
         "c-donor-diff",
-        help="Audit unverified C-matched game functions, batch-clear pure no-ops, or register leaf C-donor fixtures",
+        help="Audit unverified C-matched game functions, batch-clear pure no-ops, or register leaf/mocked C-donor fixtures",
     )
     sub.add_argument("--audit", action="store_true", help="Classify all unverified C-matched game functions")
     sub.add_argument("--clear-noops", action="store_true", help="Batch-verify all pure no-op C-matched stubs")
     sub.add_argument("--register-leaves", action="store_true", help="Register c_donor_diff fixtures for compile-ready leaf C donors")
+    sub.add_argument("--register-mocked", action="store_true", help="Register c_donor_diff fixtures with C mock stubs for callee-dependent C donors")
     sub.add_argument("--function", default=None, help="Function to differential-test against its C donor")
     sub.add_argument("--rust", type=Path, default=None, help="Path to candidate Rust source file")
     sub.add_argument("--cases", type=int, default=128)

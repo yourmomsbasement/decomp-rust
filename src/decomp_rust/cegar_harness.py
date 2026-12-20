@@ -746,7 +746,7 @@ class CegarDemandPager(g15.DemandPager15):
                                     k = len(self.slots)
                                     widths = (64, 64, 64, 64, 64, 64)
                                     ref.install_slot(k, widths)
-                                    self.slots.append(dict(kind="indirect", addr=laddr, widths=widths))
+                                    self.slots.append(dict(slot=len(self.slots), kind="indirect", addr=laddr, widths=widths))
                                     self.slot_by_addr[laddr] = k
                                 taddr = rrt.TRAMPOLINE_BASE + (2 * k) * 0x1000
                                 case["writes"] = [w for w in case["writes"] if w[0] != laddr]
@@ -771,7 +771,7 @@ class CegarDemandPager(g15.DemandPager15):
                                     k = len(self.slots)
                                     widths = (64, 64, 64, 64, 64, 64)
                                     ref.install_mock(faddr, k, widths, is_import=False)
-                                    self.slots.append(dict(kind="mock", name=f"func_{faddr:08X}", addr=faddr, widths=widths, is_import=False))
+                                    self.slots.append(dict(slot=len(self.slots), kind="mock", name=f"func_{faddr:08X}", addr=faddr, widths=widths, is_import=False))
                                     self._protected_pages.add(pg_f)
                                     patched_call = True
                                 except (UcError, ValueError):
@@ -2312,7 +2312,7 @@ def discover_cegar(image, spec, required, edges, cmov_wanted, root_ops):
         if kh:
             kb_hints[k] = kh
         ref.install_mock(minfo["address"], k, w, is_import=minfo.get("is_import", False))
-        slots.append(dict(kind="mock", name=mname, addr=minfo["address"], widths=w, is_import=minfo.get("is_import", False)))
+        slots.append(dict(slot=len(slots), kind="mock", name=mname, addr=minfo["address"], widths=w, is_import=minfo.get("is_import", False)))
 
     slot_by_addr = {sl["addr"]: k for k, sl in enumerate(slots) if sl.get("kind", "indirect") == "indirect"}
     spare_idx = min(g15.MAX_OBJECTS - 4, max(16, len(ref.arena_pages) + 6))
