@@ -570,6 +570,7 @@ class Project:
             "family_runtime.py", "boundaries.py", "call_fixture.py", "internal_fixture.py",
             "scalar_fixture.py", "routed_fixture.py", "frame_runner.py", "recursive_abi.py",
             "generated.py", "generated_runner.py", "large_fixture.py", "authored.py",
+            "gen17_runner.py", "c_donor_diff.py",
         ]
         parts = [self.reference_sha1]
         for mf in mod_files:
