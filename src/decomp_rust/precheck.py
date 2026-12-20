@@ -99,6 +99,22 @@ def run_precheck(project, function: str, source: str, *, include_raw_asm: bool =
                 violations.append({"check": "raw_asm", "message": err})
         run("raw_asm", _raw)
 
+    def _global_shadow():
+        m = re.search(
+            r"(?:#\[(?:no_mangle|export_name\s*=\s*\"[^\"]+\")\]\s*)?"
+            r"(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?(D_[0-9A-Fa-f]{6,16})\s*:[^=]+=",
+            source,
+        )
+        if m:
+            violations.append({
+                "check": "global_shadow",
+                "message": (
+                    f"Do not define retail global `{m.group(1)}` as a local Rust static (it shadows retail_links.ld "
+                    f"in the hybrid ELF!). Declare it inside `extern \"C\" {{ static mut {m.group(1)}: u8; }}` instead."
+                ),
+            })
+    run("global_shadow", _global_shadow)
+
     if os.environ.get("DECOMP_NO_ABI_GATE") == "1":
         skipped.extend(GATED_CHECKS)
     else:

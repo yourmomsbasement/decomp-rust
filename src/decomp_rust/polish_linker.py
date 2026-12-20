@@ -1016,6 +1016,27 @@ def patch_ps4_hybrid_elf(
     )
 
     payload_vaddr_min = int(verified_meta.get("payload_vaddr") or 0x8000000)
+    # Guard: verify ZERO retail globals (D_XXXXXXXX) were shadowed into Rust payload .data/.bss (>= payload_vaddr_min)!
+    try:
+        nm_proc = subprocess.run(["nm", str(payload_elf)], capture_output=True, text=True, timeout=30)
+        if nm_proc.returncode == 0:
+            shadowed = []
+            for line in nm_proc.stdout.splitlines():
+                parts = line.split()
+                if len(parts) == 3 and re.fullmatch(r"D_[0-9A-Fa-f]{6,16}", parts[2]):
+                    try:
+                        sym_va = int(parts[0], 16)
+                    except ValueError:
+                        continue
+                    if sym_va >= payload_vaddr_min:
+                        shadowed.append(f"{parts[2]}@0x{sym_va:x}")
+            if shadowed:
+                raise ValueError(
+                    f"Refusing to patch hybrid ELF: {len(shadowed)} retail global(s) shadowed in Rust payload: "
+                    + ", ".join(shadowed[:10])
+                )
+    except FileNotFoundError:
+        pass
     payload_loads = [s for s in _parse_elf64_load_segments(payload_bytes) if s["vaddr"] >= payload_vaddr_min]
     if not payload_loads:
         raise ValueError("Linked rust_payload.elf has no Rust PT_LOAD segments >= payload_vaddr")
