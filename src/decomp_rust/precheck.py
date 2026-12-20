@@ -102,7 +102,7 @@ def run_precheck(project, function: str, source: str, *, include_raw_asm: bool =
     def _global_shadow():
         m = re.search(
             r"(?:#\[(?:no_mangle|export_name\s*=\s*\"[^\"]+\")\]\s*)?"
-            r"(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?(D_[0-9A-Fa-f]{6,16})\s*:[^=]+=",
+            r"(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?(D_[0-9A-Fa-f]{6,16})\s*:[^;=]+=",
             source,
         )
         if m:

@@ -1358,7 +1358,7 @@ def export_crate(project, dest_dir: Path, *, shards: int = 64, crate_name: str =
             # that shadows `PROVIDE(D_XXXXXXXX = __retail_image_base + 0x...)` in retail_links.ld!
             body = re.sub(
                 r"(?:#\[(?:no_mangle|export_name\s*=\s*\"[^\"]+\")\]\s*)?"
-                r"(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?(D_[0-9A-Fa-f]{6,16})\s*:[^=]+=\s*(?:\[[^\]]*\]|[^;]+);",
+                r"(?:pub(?:\([^)]*\))?\s+)?static\s+(?:mut\s+)?(D_[0-9A-Fa-f]{6,16})\s*:[^;=]+=\s*(?:\[[^\]]*\]|[^;]+);",
                 r'extern "C" { static mut \1: u8; }',
                 body,
             )
