@@ -780,55 +780,75 @@ class DuetMcpService:
         raise ValueError(f"Unknown tool: {name}")
 
     def _duet_audit_context(self, *, function: str) -> dict:
+        """Collect oracle/audit records for one function.
+
+        Each report is read independently and tolerates both dict and list shapes
+        (e.g. ``global_map.json`` stores ``atomic_functions`` as a sorted list), so a
+        format change in one file can never fail the whole call.
+        """
         fn = self._norm_func(function)
         out: dict = {"ok": True, "function": fn}
-        for key, rel, extractor in (
-            ("abi_oracle", "abi_oracle.json", lambda d: (d.get("functions") or {}).get(fn)),
-            ("atomic_function", "global_map.json", lambda d: (d.get("atomic_functions") or {}).get(fn)),
-        ):
+        errors: dict[str, str] = {}
+
+        def load(rel: str):
             p = self.root / rel
-            if p.is_file():
-                try:
-                    val = extractor(json.loads(p.read_text(encoding="utf-8")))
-                    if val:
-                        out[key] = val
-                except (OSError, ValueError):
-                    pass
-        at_p = self.root / "addr_trace_report.json"
-        if at_p.is_file():
+            if not p.is_file():
+                return None
+            return json.loads(p.read_text(encoding="utf-8"))
+
+        def section(key: str, rel: str, extract) -> None:
             try:
-                at = json.loads(at_p.read_text(encoding="utf-8"))
-                for rec in (at.get("results") or []):
-                    if rec.get("function") == fn:
-                        out["addr_trace"] = rec
+                data = load(rel)
+                if data is None:
+                    return
+                val = extract(data)
+                if val:
+                    out[key] = val
+            except Exception as exc:  # noqa: BLE001 - one bad report must not sink the rest
+                errors[key] = f"{type(exc).__name__}: {exc}"
+
+        section("abi_oracle", "abi_oracle.json", lambda d: _audit_lookup(_audit_get(d, "functions"), fn))
+        section("atomic_function", "global_map.json", lambda d: _audit_lookup(_audit_get(d, "atomic_functions"), fn))
+        section("addr_trace", "addr_trace_report.json",
+                lambda d: next(iter(_audit_records(_audit_get(d, "results") if isinstance(d, dict) else d, fn)), None))
+
+        def hunt(d):
+            ce = _audit_records(_audit_get(d, "counterexamples"), fn)
+            uf = _audit_records(_audit_get(d, "unmocked_failures"), fn)
+            return {"counterexamples": ce, "unmocked_failures": uf} if (ce or uf) else None
+
+        section("hunt", "hunt_schedule.json", hunt)
+
+        def vtables(d):
+            res: dict = {}
+            method = _audit_lookup(_audit_get(d, "methods"), fn)
+            if method:
+                res["virtual_method"] = method
+            hits = []
+            vt = _audit_get(d, "vtables")
+            items = vt.items() if isinstance(vt, dict) else (
+                ((v.get("sym") or v.get("va"), v) for v in vt if isinstance(v, dict)) if isinstance(vt, list) else ())
+            for vaddr, vinfo in items:
+                slots = (vinfo.get("slots") or vinfo.get("methods") or []) if isinstance(vinfo, dict) else []
+                if any(fn in str(s) for s in slots):
+                    hits.append({"vtable": vaddr, "slot_count": len(slots)})
+                    if len(hits) >= 8:
                         break
-            except (OSError, ValueError):
-                pass
-        hs_p = self.root / "hunt_schedule.json"
-        if hs_p.is_file():
-            try:
-                hs = json.loads(hs_p.read_text(encoding="utf-8"))
-                ce = [x for x in (hs.get("counterexamples") or []) if x.get("function") == fn]
-                uf = [x for x in (hs.get("unmocked_failures") or []) if x.get("function") == fn]
-                if ce or uf:
-                    out["hunt"] = {"counterexamples": ce, "unmocked_failures": uf}
-            except (OSError, ValueError):
-                pass
-        vt_p = self.root / "vtable_oracle.json"
-        if vt_p.is_file():
-            try:
-                vt = json.loads(vt_p.read_text(encoding="utf-8"))
-                hits = []
-                for vaddr, vinfo in (vt.get("vtables") or {}).items():
-                    slots = vinfo.get("slots") or vinfo.get("methods") or []
-                    if any(fn in str(s) for s in slots):
-                        hits.append({"vtable": vaddr, "slot_count": len(slots)})
-                        if len(hits) >= 8:
-                            break
-                if hits:
-                    out["vtable_memberships"] = hits
-            except (OSError, ValueError):
-                pass
+            if hits:
+                res["vtable_memberships"] = hits
+            return res
+
+        try:
+            vres = None
+            data = load("vtable_oracle.json")
+            if data is not None:
+                vres = vtables(data)
+            for k, v in (vres or {}).items():
+                out[k] = v
+        except Exception as exc:  # noqa: BLE001
+            errors["vtable_oracle"] = f"{type(exc).__name__}: {exc}"
+        if errors:
+            out["section_errors"] = errors
         with closing(self.board.connect()) as db:
             if db.execute("SELECT 1 FROM sqlite_master WHERE name='readability_queue'").fetchone():
                 row = db.execute(
@@ -2257,3 +2277,33 @@ class DuetMcpService:
             except OSError:
                 pass
             return self.stats()
+
+
+def _audit_get(d, key: str):
+    """``d.get(key)`` that returns None instead of raising on non-dict reports."""
+    return d.get(key) if isinstance(d, dict) else None
+
+
+def _audit_lookup(container, fn: str):
+    """Look ``fn`` up in a dict (value) or a list (membership flag / matching record)."""
+    if isinstance(container, dict):
+        return container.get(fn)
+    if isinstance(container, (list, tuple, set)):
+        for item in container:
+            if item == fn:
+                return True
+            if isinstance(item, dict) and item.get("function") == fn:
+                return item
+    return None
+
+
+def _audit_records(seq, fn: str) -> list:
+    """Records in ``seq`` whose ``function`` field is ``fn`` (tolerates non-list / non-dict items)."""
+    if isinstance(seq, dict):
+        val = seq.get(fn)
+        if val is None:
+            return []
+        return val if isinstance(val, list) else [val]
+    if not isinstance(seq, list):
+        return []
+    return [x for x in seq if isinstance(x, dict) and x.get("function") == fn]
