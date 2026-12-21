@@ -1083,12 +1083,19 @@ class LocalOpsMcpService:
         if isinstance(gmap, dict):
             if sym in (gmap.get("globals") or {}):
                 out["global_map"] = gmap["globals"][sym]
-            if sym in (gmap.get("atomic_functions") or {}):
-                out["atomic_function"] = gmap["atomic_functions"][sym]
+            atomic = gmap.get("atomic_functions") or {}
+            if sym in atomic:
+                # global_map.json stores atomic_functions as a sorted list of names.
+                out["atomic_function"] = atomic[sym] if isinstance(atomic, dict) else True
 
         vt = self.cache.load(self.root / "vtable_oracle.json")
         if isinstance(vt, dict):
+            methods = vt.get("methods") or {}
+            if isinstance(methods, dict) and sym in methods:
+                out["virtual_method"] = methods[sym]
             vtables = vt.get("vtables") or {}
+            if not isinstance(vtables, dict):
+                vtables = {}
             if sym in vtables:
                 out["vtable"] = vtables[sym]
             elif sym.startswith("func_"):
